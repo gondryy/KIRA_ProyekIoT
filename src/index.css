@@ -1,0 +1,37 @@
+@import "tailwindcss";
+
+@theme {
+  --font-saeda: 'LT Saeda', sans-serif;
+  --color-dash-header: #1E5C2B;       /* Hijau gelap navbar header */
+  --color-dash-bg-card: #FFF8E7;      /* Krem terang kartu utama */
+  --color-dash-text-dark: #3B1E13;    /* Cokelat tua untuk judul */
+  --color-dash-green: #1E822F;        /* Hijau angka countdown & kartu Schedule */
+  --color-dash-orange: #F3A831;       /* Oranye kartu Food Capacity */
+}
+
+@utility bg-checkerboard {
+  background-color: #FCD780;
+  background-image: url('/bg.gif');
+  background-size: 2%;
+  background-repeat: repeat;
+}
+
+@font-face {
+  font-family: 'LT Saeda';
+  src: url('./assets/fonts/LTSaeada-Regular.otf') format('opentype');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'LT Saeda';
+  src: url('./assets/fonts/LTSaeada-ExtraBold.otf') format('opentype');
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+body {
+  font-family: 'LT Saeda', sans-serif;
+}
