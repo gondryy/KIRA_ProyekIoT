@@ -1,4 +1,3 @@
-// Polyfill Crypto untuk kompatibilitas MongoDB Driver
 const crypto = require('crypto');
 if (!globalThis.crypto) {
   globalThis.crypto = crypto;
@@ -12,6 +11,7 @@ const cors = require('cors');
 // Import Routes
 const logRoutes = require('./routes/logRoutes');
 const scheduleRoutes = require('./routes/scheduleRoutes');
+const userRoutes = require('./routes/userRoutes');
 
 const app = express();
 
@@ -22,6 +22,7 @@ app.use(express.json());
 // Register API Routes
 app.use('/api/logs', logRoutes);
 app.use('/api/schedules', scheduleRoutes);
+app.use('/api/users', userRoutes);
 
 // Database Connection
 mongoose.connect(process.env.MONGODB_URI)
