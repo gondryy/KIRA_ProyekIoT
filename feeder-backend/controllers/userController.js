@@ -59,3 +59,36 @@ exports.login = async (req, res) => {
     res.status(500).json({ success: false, error: error.message });
   }
 };
+
+// --- TAMBAHKAN FUNGSI INI ---
+exports.changePassword = async (req, res) => {
+  try {
+    const { oldPassword, newPassword } = req.body;
+    const userId = req.user.userId;
+
+    const user = await prisma.user.findUnique({
+      where: { id: userId }
+    });
+
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'User tidak ditemukan' });
+    }
+
+    const isMatch = await bcrypt.compare(oldPassword, user.passwordHash);
+    if (!isMatch) {
+      return res.status(400).json({ success: false, message: 'Password lama tidak sesuai' });
+    }
+
+    const salt = await bcrypt.genSalt(10);
+    const newPasswordHash = await bcrypt.hash(newPassword, salt);
+
+    await prisma.user.update({
+      where: { id: userId },
+      data: { passwordHash: newPasswordHash }
+    });
+
+    res.status(200).json({ success: true, message: 'Password berhasil diperbarui' });
+  } catch (error) {
+    res.status(500).json({ success: false, error: error.message });
+  }
+};

@@ -4,14 +4,14 @@ module.exports = (req, res, next) => {
   const token = req.header('Authorization')?.replace('Bearer ', '');
 
   if (!token) {
-    return res.status(401).json({ success: false, message: 'Akses ditolak. Token tidak ditemukan.' });
+    return res.status(401).json({ success: false, message: 'Akses ditolak, token tidak ditemukan' });
   }
 
   try {
     const decoded = jwt.verify(token, process.env.JWT_SECRET || 'kira_secret_key_123');
-    req.user = decoded;
+    req.user = decoded; // Berisi { userId, username }
     next();
-  } catch (ex) {
-    res.status(400).json({ success: false, message: 'Token tidak valid.' });
+  } catch (err) {
+    res.status(401).json({ success: false, message: 'Token tidak valid' });
   }
 };

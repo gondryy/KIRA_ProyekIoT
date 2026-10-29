@@ -5,8 +5,8 @@ if (!globalThis.crypto) {
 
 require('dotenv').config();
 const express = require('express');
-const mongoose = require('mongoose');
 const cors = require('cors');
+const prisma = require('./config/prisma'); // Import Prisma client
 
 // Import Routes
 const logRoutes = require('./routes/logRoutes');
@@ -24,18 +24,18 @@ app.use('/api/logs', logRoutes);
 app.use('/api/schedules', scheduleRoutes);
 app.use('/api/users', userRoutes);
 
-// Database Connection
-mongoose.connect(process.env.MONGODB_URI)
-  .then(() => console.log('✅ Connected to MongoDB Atlas Database'))
-  .catch((err) => console.error('❌ MongoDB Connection Error:', err));
+// Connect and verify PostgreSQL via Prisma
+prisma.$connect()
+  .then(() => console.log('✅ Connected to PostgreSQL Database via Prisma'))
+  .catch((err) => console.error('❌ PostgreSQL Connection Error:', err));
 
 // Root Endpoint Test
 app.get('/', (req, res) => {
-  res.json({ message: 'Automatic Chicken Feeder API is Running' });
+  res.json({ message: 'Automatic Feeder API is Running' });
 });
 
 // Start Server
 const PORT = process.env.PORT || 5000;
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`🚀 Server running on http://172.20.10.8:${PORT}`);
+  console.log(`🚀 Server running on http://localhost:${PORT}`);
 });
