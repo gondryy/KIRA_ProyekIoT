@@ -1,24 +1,28 @@
+import { useState } from "react";
 import AuthForm from "./components/AuthForm";
+import Dashboard from "./components/Dashboard";
 
-function App() {
+export default function App() {
+  const [user, setUser] = useState(null);
+
+  const handleLogin = (userData) => {
+    setUser(userData);
+  };
+
+  const handleLogout = () => {
+    setUser(null);
+  };
+
   return (
     <div>
-      <AuthForm />
+      {!user ? (
+        <AuthForm onLogin={handleLogin} />
+      ) : (
+        <Dashboard 
+          username={user.username} 
+          onLogout={handleLogout} 
+        />
+      )}
     </div>
   );
 }
-
-export default App;
-
-// import Dashboard from "./components/Dashboard";
-// import CountdownTimer from "./components/CountdownTimer";
-
-// export default function App() {
-//   return (
-//     <div>
-//       {/* Kirim username kustom langsung di sini */}
-//       <Dashboard username="MbahnyaDarus67" onLogout={() => alert('Logout clicked')} />
-//       {/* <CountdownTimer /> */}
-//     </div>
-//   );
-// }
