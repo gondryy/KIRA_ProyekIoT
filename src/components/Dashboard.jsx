@@ -1,4 +1,16 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
+
+const API_BASE_URL = 'http://localhost:5000/api';
+
+// Konstanta kalibrasi mekanik (ubah sesuai kapasitas wadah & kecepatan auger)
+const MAX_CAPACITY_GRAMS = 625; // 100% penuh = 625g (80% = 500g)
+const GRAMS_PER_SECOND = 5;    // 1 detik putaran motor = 5g pakan
+
+const SESSION_TEMPLATES = [
+  { id: 1, dbId: null, name: "Sesi 1", time: "05:00", portion: 50, icon: "☀️", color: "bg-[#8CB253]" },
+  { id: 2, dbId: null, name: "Sesi 2", time: "11:00", portion: 40, icon: "🌤️", color: "bg-[#E68128]" },
+  { id: 3, dbId: null, name: "Sesi 3", time: "16:30", portion: 45, icon: "🌅", color: "bg-[#F3A831]" },
+];
 
 // Helper format tanggal DD-MM-YYYY
 const formatDateDDMMYYYY = (dateObj = new Date()) => {
@@ -8,77 +20,150 @@ const formatDateDDMMYYYY = (dateObj = new Date()) => {
   return `${day}-${month}-${year}`;
 };
 
-export default function Dashboard({ username = "MbahnyaDarus67", onLogout }) {
-  // 1. State Utama Jadwal Pakan (Default 4 Sesi)
-  const [schedules, setSchedules] = useState([
-    { id: 1, name: "Sesi 1", time: "05:00", portion: 50, icon: "☀️", color: "bg-[#8CB253]" },
-    { id: 2, name: "Sesi 2", time: "11:00", portion: 40, icon: "🌤️", color: "bg-[#E68128]" },
-    { id: 3, name: "Sesi 3", time: "16:30", portion: 45, icon: "🌅", color: "bg-[#F3A831]" },
-    { id: 4, name: "Sesi 4", time: "20:00", portion: 60, icon: "🌙", color: "bg-[#4A7C59]" },
-  ]);
+// Helper format jam HH:MM WIB
+const formatTimeHHMM = (dateObj) => {
+  const hh = String(dateObj.getHours()).padStart(2, '0');
+  const mm = String(dateObj.getMinutes()).padStart(2, '0');
+  return `${hh}:${mm}`;
+};
+
+export default function Dashboard({ user, username = "MbahnyaDarus67", onLogout }) {
+  // 1. State Utama Jadwal Pakan
+  const [schedules, setSchedules] = useState(SESSION_TEMPLATES);
+  const [isSavingSchedule, setIsSavingSchedule] = useState(false);
 
   // 2. State Kapasitas Pakan (Data dari Sensor VL53L0X)
   const [foodCapacity, setFoodCapacity] = useState({
-    percentage: 80,
-    grams: 500,
+    percentage: 0,
+    grams: 0,
   });
 
-  // 3. State Tanggal Aktif & Riwayat Pemberian Pakan Harian (Reset setiap 24 jam / pergantian hari)
+  // 3. State Tanggal Aktif & Seluruh Riwayat Pemberian Pakan (hingga 30 hari)
   const [currentDate, setCurrentDate] = useState(() => formatDateDDMMYYYY());
+  const [allFeedingLogs, setAllFeedingLogs] = useState([]);
 
-  const [feedingLogs, setFeedingLogs] = useState(() => {
-    const today = formatDateDDMMYYYY();
-    const savedDate = localStorage.getItem('kira_log_date');
-    const savedLogs = localStorage.getItem('kira_feeding_logs');
+  // State Modal Unduh CSV
+  const [isCsvModalOpen, setIsCsvModalOpen] = useState(false);
+  const [csvRange, setCsvRange] = useState('1d'); // '1d' | '7d' | '30d'
 
-    if (savedDate === today && savedLogs) {
-      return JSON.parse(savedLogs);
+  // Ambil daftar jadwal dari Backend
+  const fetchSchedules = useCallback(async () => {
+    try {
+      const response = await fetch(`${API_BASE_URL}/schedules`);
+      const result = await response.json();
+
+      if (response.ok && result.success && Array.isArray(result.data) && result.data.length > 0) {
+        const mapped = SESSION_TEMPLATES.map((tpl, idx) => {
+          const dbItem = result.data[idx];
+          if (!dbItem) return tpl;
+          return {
+            ...tpl,
+            dbId: dbItem.id,
+            time: dbItem.feedingTime,
+            portion: Math.round((dbItem.durationSeconds || 10) * GRAMS_PER_SECOND),
+          };
+        });
+        setSchedules(mapped);
+      }
+    } catch (error) {
+      console.error('Gagal memuat jadwal dari backend:', error);
     }
+  }, []);
 
-    return [
-      { id: 1, label: "Sesi 1", time: "05:00", trigger: "Otomatis", portion: 50 },
-      { id: 2, label: "Manual", time: "08:45", trigger: "Manual", portion: 53 },
-      { id: 3, label: "Sesi 2", time: "11:00", trigger: "Otomatis", portion: 40 },
-      { id: 4, label: "Sesi 3", time: "16:30", trigger: "Otomatis", portion: 60 },
-    ];
-  });
+  // Ambil data sensor laser (TELEMETRY) & riwayat pakan (FEEDING_EVENT)
+  const fetchLogsAndTelemetry = useCallback(async () => {
+    try {
+      // A. Ambil 1 data sensor laser terbaru
+      const telemetryRes = await fetch(`${API_BASE_URL}/logs?type=TELEMETRY&limit=1`);
+      const telemetryResult = await telemetryRes.json();
 
-  // Simpan riwayat & tanggal aktif ke localStorage
+      if (telemetryRes.ok && telemetryResult.success && telemetryResult.data.length > 0) {
+        const latest = telemetryResult.data[0];
+        const pct = Math.min(100, Math.max(0, Math.round(latest.remainingPct ?? 0)));
+        const grams = Math.round((pct / 100) * MAX_CAPACITY_GRAMS);
+        setFoodCapacity({ percentage: pct, grams });
+      }
+
+      // B. Ambil riwayat pemberian pakan hingga 200 log terakhir (mencakup 1 bulan)
+      const eventRes = await fetch(`${API_BASE_URL}/logs?type=FEEDING_EVENT&limit=200`);
+      const eventResult = await eventRes.json();
+
+      if (eventRes.ok && eventResult.success && Array.isArray(eventResult.data)) {
+        const formattedEvents = eventResult.data.map((log) => {
+          const rawDate = new Date(log.createdAt);
+          const isManual = (log.triggerSource || '').toLowerCase().includes('manual');
+          const duration = log.durationSeconds || 0;
+          return {
+            id: log.id,
+            rawDate,
+            dateStr: formatDateDDMMYYYY(rawDate),
+            label: isManual ? 'Manual' : (log.triggerSource || 'Otomatis'),
+            time: formatTimeHHMM(rawDate),
+            trigger: isManual ? 'Manual' : 'Otomatis',
+            durationSeconds: duration,
+            portion: Math.round(duration * GRAMS_PER_SECOND),
+          };
+        });
+
+        setAllFeedingLogs(formattedEvents);
+      }
+    } catch (error) {
+      console.error('Gagal memuat data telemetri/riwayat:', error);
+    }
+  }, []);
+
+  // Jalankan saat halaman dibuka & polling setiap 5 detik
   useEffect(() => {
-    localStorage.setItem('kira_log_date', currentDate);
-    localStorage.setItem('kira_feeding_logs', JSON.stringify(feedingLogs));
-  }, [currentDate, feedingLogs]);
+    fetchSchedules();
+    fetchLogsAndTelemetry();
 
-  // Cek pergantian hari setiap detik untuk reset log otomatis pada pukul 00:00
+    const interval = setInterval(() => {
+      fetchLogsAndTelemetry();
+    }, 5000);
+
+    return () => clearInterval(interval);
+  }, [fetchSchedules, fetchLogsAndTelemetry]);
+
+  // Cek pergantian hari setiap detik untuk memperbarui tanggal aktif
   useEffect(() => {
     const dayWatcher = setInterval(() => {
       const todayStr = formatDateDDMMYYYY(new Date());
       if (todayStr !== currentDate) {
         setCurrentDate(todayStr);
-        setFeedingLogs([]);
       }
     }, 1000);
 
     return () => clearInterval(dayWatcher);
   }, [currentDate]);
 
-  // Hitung total gram pakan yang tercurah hari ini
-  const totalFeedToday = feedingLogs.reduce((total, log) => total + log.portion, 0);
+  // Filter khusus riwayat HARI INI untuk ditampilkan di kartu dashboard
+  const todayFeedingLogs = allFeedingLogs.filter((log) => log.dateStr === currentDate);
+  const totalFeedToday = todayFeedingLogs.reduce((total, log) => total + log.portion, 0);
 
-  // Option list untuk Jam (00-23) dan Menit (00-59)
+  // Filter riwayat berdasarkan pilihan rentang waktu CSV ('1d' | '7d' | '30d')
+  const getFilteredLogsForCsv = (range) => {
+    const now = new Date();
+    if (range === '1d') {
+      return allFeedingLogs.filter((log) => log.dateStr === currentDate);
+    }
+    const days = range === '7d' ? 7 : 30;
+    const cutoff = new Date(now.getFullYear(), now.getMonth(), now.getDate() - (days - 1), 0, 0, 0, 0);
+    return allFeedingLogs.filter((log) => log.rawDate >= cutoff);
+  };
+
+  const selectedCsvLogs = getFilteredLogsForCsv(csvRange);
+  const selectedCsvTotalGrams = selectedCsvLogs.reduce((sum, log) => sum + log.portion, 0);
+
   const hoursList = Array.from({ length: 24 }, (_, i) => String(i).padStart(2, '0'));
   const minutesList = Array.from({ length: 60 }, (_, i) => String(i).padStart(2, '0'));
 
-  // State Modal Popup Schedule & Logout
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isLogoutModalOpen, setIsLogoutModalOpen] = useState(false);
   const [tempSchedules, setTempSchedules] = useState([]);
   const [isEqualPortions, setIsEqualPortions] = useState(false);
-
-  // State Countdown
   const [timeLeft, setTimeLeft] = useState({ hours: '00', minutes: '00', seconds: '00' });
 
-  // 4. Logika Menghitung Countdown ke Jadwal Terdekat
+  // Logika Menghitung Countdown ke Jadwal Terdekat
   useEffect(() => {
     const calculateCountdown = () => {
       const now = new Date();
@@ -107,7 +192,6 @@ export default function Dashboard({ username = "MbahnyaDarus67", onLogout }) {
       if (!nextTarget) return;
 
       const diffInSeconds = Math.max(0, Math.floor((nextTarget - now) / 1000));
-
       const h = String(Math.floor(diffInSeconds / 3600)).padStart(2, '0');
       const m = String(Math.floor((diffInSeconds % 3600) / 60)).padStart(2, '0');
       const s = String(diffInSeconds % 60).padStart(2, '0');
@@ -117,27 +201,33 @@ export default function Dashboard({ username = "MbahnyaDarus67", onLogout }) {
 
     calculateCountdown();
     const timer = setInterval(calculateCountdown, 1000);
-
     return () => clearInterval(timer);
   }, [schedules]);
 
-  // 5. Handler Download CSV Riwayat Harian
-  const handleDownloadCSV = () => {
-    if (feedingLogs.length === 0) {
-      alert("Belum ada riwayat pemberian pakan hari ini untuk diunduh.");
+  // Handler Eksekusi Download CSV sesuai rentang waktu terpilih
+  const handleExecuteDownloadCSV = () => {
+    if (selectedCsvLogs.length === 0) {
+      alert("Tidak ada riwayat pemberian pakan pada rentang waktu yang dipilih.");
       return;
     }
 
-    const headers = ["Tanggal", "Waktu (WIB)", "Keterangan", "Tipe Pemicu", "Jumlah Pakan (g)"];
-    const rows = feedingLogs.map((log) => [
-      currentDate,
+    const rangeLabelMap = {
+      '1d': `hari-ini-${currentDate}`,
+      '7d': `7-hari-terakhir-${currentDate}`,
+      '30d': `1-bulan-terakhir-${currentDate}`,
+    };
+
+    const headers = ["Tanggal", "Waktu (WIB)", "Keterangan", "Tipe Pemicu", "Durasi Motor (detik)", "Jumlah Pakan (g)"];
+    const rows = selectedCsvLogs.map((log) => [
+      log.dateStr,
       log.time,
       log.label,
       log.trigger,
+      log.durationSeconds,
       log.portion,
     ]);
 
-    rows.push(["TOTAL", "", "", "", totalFeedToday]);
+    rows.push(["TOTAL", "", "", "", "", selectedCsvTotalGrams]);
 
     const csvContent = [
       headers.join(","),
@@ -148,14 +238,15 @@ export default function Dashboard({ username = "MbahnyaDarus67", onLogout }) {
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.setAttribute("download", `riwayat-pakan-${currentDate}.csv`);
+    link.setAttribute("download", `riwayat-pakan-${rangeLabelMap[csvRange]}.csv`);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
     URL.revokeObjectURL(url);
+    setIsCsvModalOpen(false);
   };
 
-  // 6. Handler Modal Popup Schedule
+  // Handler Modal Popup Schedule
   const handleOpenModal = () => {
     setTempSchedules(JSON.parse(JSON.stringify(schedules)));
     setIsModalOpen(true);
@@ -198,14 +289,48 @@ export default function Dashboard({ username = "MbahnyaDarus67", onLogout }) {
     }
   };
 
-  const handleSave = () => {
-    setSchedules(tempSchedules);
-    setIsModalOpen(false);
+  // Simpan Jadwal ke PostgreSQL via Backend
+  const handleSave = async () => {
+    if (!user?.id) {
+      alert('Sesi user tidak valid. Silakan keluar dan masuk kembali.');
+      return;
+    }
+
+    setIsSavingSchedule(true);
+    try {
+      const existingIds = schedules.filter((s) => s.dbId).map((s) => s.dbId);
+      await Promise.all(
+        existingIds.map((id) =>
+          fetch(`${API_BASE_URL}/schedules/${id}`, { method: 'DELETE' })
+        )
+      );
+
+      await Promise.all(
+        tempSchedules.map((session) =>
+          fetch(`${API_BASE_URL}/schedules`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              userId: user.id,
+              feedingTime: session.time,
+              durationSeconds: Math.max(1, Math.round(session.portion / GRAMS_PER_SECOND)),
+            }),
+          })
+        )
+      );
+
+      await fetchSchedules();
+      setIsModalOpen(false);
+    } catch (error) {
+      console.error('Gagal menyimpan jadwal:', error);
+      alert('Gagal menyimpan jadwal ke server.');
+    } finally {
+      setIsSavingSchedule(false);
+    }
   };
 
   return (
     <div className="min-h-screen bg-checkerboard font-saeda flex flex-col items-center">
-      {/* Custom Scrollbar */}
       <style>{`
         .history-scroll::-webkit-scrollbar {
           width: 6px;
@@ -221,8 +346,19 @@ export default function Dashboard({ username = "MbahnyaDarus67", onLogout }) {
         .history-scroll::-webkit-scrollbar-thumb:hover {
           background: #692515;
         }
+          .history-scroll::-webkit-scrollbar-thumb:hover {
+          background: #692515;
+        }
+        input[type=number]::-webkit-inner-spin-button,
+        input[type=number]::-webkit-outer-spin-button {
+          -webkit-appearance: none;
+          margin: 0;
+        }
+        input[type=number] {
+          -moz-appearance: textfield;
+        }
       `}</style>
-      
+
       {/* Navbar Atas */}
       <header className="w-full bg-[#1E5C2B] text-white px-6 py-3 flex justify-between items-center shadow-md">
         <div className="flex items-center gap-2">
@@ -234,7 +370,7 @@ export default function Dashboard({ username = "MbahnyaDarus67", onLogout }) {
 
         <div className="flex items-center gap-4 text-sm font-semibold">
           <button className="hover:opacity-80 transition text-lg" title="Notifikasi">🔔</button>
-          <button 
+          <button
             onClick={() => setIsLogoutModalOpen(true)}
             className="flex items-center gap-1.5 hover:underline transition cursor-pointer"
           >
@@ -245,7 +381,6 @@ export default function Dashboard({ username = "MbahnyaDarus67", onLogout }) {
 
       {/* Konten Utama */}
       <main className="w-full max-w-4xl px-4 py-8 flex-1 flex flex-col gap-6">
-        
         {/* Kartu Utama: PAKAN BERIKUTNYA & Countdown */}
         <div className="bg-[#FFF8E7] rounded-3xl p-6 md:p-8 text-center shadow-lg border-2 border-[#F3A831]/20">
           <h2 className="text-2xl md:text-3xl font-extrabold text-[#3B1E13] tracking-wider mb-2">
@@ -258,7 +393,6 @@ export default function Dashboard({ username = "MbahnyaDarus67", onLogout }) {
 
         {/* Baris 3 Kartu Menu */}
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4 md:gap-6">
-          
           {/* Kartu 1: KAPASITAS PAKAN */}
           <div className="bg-[#F3A831] rounded-3xl p-5 h-64 flex flex-col justify-between shadow-md">
             <h3 className="text-xl font-extrabold text-[#3B1E13] text-center leading-tight">
@@ -266,26 +400,24 @@ export default function Dashboard({ username = "MbahnyaDarus67", onLogout }) {
             </h3>
 
             <div className="flex items-center justify-center gap-4 my-auto px-2">
-              {/* Indikator 3 Bar Kapasitas */}
               <div className="flex flex-col gap-2 w-20">
-                <div 
+                <div
                   className={`h-7 rounded-md transition-colors duration-300 ${
                     foodCapacity.percentage > 80 ? 'bg-[#78B159]' : 'bg-[#FFF8E7]'
                   }`}
                 />
-                <div 
+                <div
                   className={`h-7 rounded-md transition-colors duration-300 ${
                     foodCapacity.percentage >= 40 ? 'bg-[#78B159]' : 'bg-[#FFF8E7]'
                   }`}
                 />
-                <div 
+                <div
                   className={`h-7 rounded-md transition-colors duration-300 ${
                     foodCapacity.percentage > 0 ? 'bg-[#78B159]' : 'bg-[#FFF8E7]'
                   }`}
                 />
               </div>
 
-              {/* Angka Persentase & Berat Gram */}
               <div className="flex flex-col items-center">
                 <span className="text-4xl md:text-5xl font-black text-[#FFF8E7] leading-none tracking-tight">
                   {foodCapacity.percentage}%
@@ -306,8 +438,8 @@ export default function Dashboard({ username = "MbahnyaDarus67", onLogout }) {
                   RIWAYAT
                 </h3>
                 <button
-                  onClick={handleDownloadCSV}
-                  title="Unduh Riwayat Harian (CSV)"
+                  onClick={() => setIsCsvModalOpen(true)}
+                  title="Pilih Rentang & Unduh Riwayat (CSV)"
                   className="bg-[#9E470E] hover:bg-[#7d370a] text-white text-[11px] font-extrabold px-2.5 py-1 rounded-full transition cursor-pointer flex items-center gap-1 shadow-2xs"
                 >
                   <span>📥</span> CSV
@@ -318,16 +450,15 @@ export default function Dashboard({ username = "MbahnyaDarus67", onLogout }) {
               </p>
             </div>
 
-            {/* List Baris Pil dengan Scrollbar Internal */}
             <div className="history-scroll flex-1 overflow-y-auto flex flex-col gap-2 pr-1.5">
-              {feedingLogs.length === 0 ? (
+              {todayFeedingLogs.length === 0 ? (
                 <div className="h-full flex items-center justify-center text-xs font-bold text-[#8C3B0B]/60 text-center px-2">
                   Belum ada riwayat pemberian pakan hari ini.
                 </div>
               ) : (
-                feedingLogs.map((log) => (
-                  <div 
-                    key={log.id} 
+                todayFeedingLogs.map((log) => (
+                  <div
+                    key={log.id}
                     className="border-2 border-[#9E470E]/60 bg-[#FEF2DC]/70 pl-3 pr-1.5 py-1 rounded-full flex justify-between items-center shrink-0"
                   >
                     <span className="text-xs font-extrabold text-[#8C3B0B] truncate">
@@ -342,7 +473,6 @@ export default function Dashboard({ username = "MbahnyaDarus67", onLogout }) {
               )}
             </div>
 
-            {/* Footer Akumulasi Total */}
             <div className="pt-2 mt-1 text-center">
               <span className="text-lg font-black text-[#8C3B0B] tracking-wide">
                 TOTAL: {totalFeedToday}g
@@ -351,7 +481,7 @@ export default function Dashboard({ username = "MbahnyaDarus67", onLogout }) {
           </div>
 
           {/* Kartu 3: JADWAL */}
-          <div 
+          <div
             onClick={handleOpenModal}
             className="bg-[#78B159] hover:bg-[#6ca44e] transition cursor-pointer rounded-3xl p-5 h-64 flex flex-col shadow-md group relative"
           >
@@ -364,7 +494,6 @@ export default function Dashboard({ username = "MbahnyaDarus67", onLogout }) {
               </span>
             </div>
 
-            {/* Menampilkan 4 Jadwal Sesi */}
             <div className="flex flex-col gap-1.5 overflow-y-auto pr-1">
               {schedules.map((item) => (
                 <div key={item.id} className="bg-black/10 hover:bg-black/20 transition py-1.5 px-3 rounded-xl flex justify-between items-center text-white font-bold text-xs md:text-sm">
@@ -374,9 +503,7 @@ export default function Dashboard({ username = "MbahnyaDarus67", onLogout }) {
               ))}
             </div>
           </div>
-
         </div>
-
       </main>
 
       {/* Footer Kecil */}
@@ -386,13 +513,75 @@ export default function Dashboard({ username = "MbahnyaDarus67", onLogout }) {
         </div>
       </footer>
 
+      {/* ================= POPUP MODAL UNDUH CSV ================= */}
+      {isCsvModalOpen && (
+        <div className="fixed inset-0 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4 z-50">
+          <div className="bg-[#FFF8E7] rounded-3xl p-6 md:p-7 w-full max-w-md shadow-2xl relative border-4 border-[#F3A831]/30">
+            <button
+              onClick={() => setIsCsvModalOpen(false)}
+              className="absolute top-4 right-4 bg-[#E28527] hover:bg-[#c9711c] text-white w-9 h-9 rounded-full font-black text-lg flex items-center justify-center shadow-md transition cursor-pointer"
+            >
+              ✕
+            </button>
+
+            <h2 className="text-2xl font-black text-[#3B1E13] mb-1 text-center">
+              Unduh Riwayat Pakan
+            </h2>
+            <p className="text-xs font-bold text-[#8C3B0B] text-center mb-5">
+              Pilih rentang waktu data yang ingin diekspor ke CSV
+            </p>
+
+            <div className="flex flex-col gap-2.5 mb-5">
+              {[
+                { id: '1d', title: 'Hari Ini (1 Hari Terakhir)', desc: `Data tanggal ${currentDate}` },
+                { id: '7d', title: '7 Hari Terakhir', desc: 'Akumulasi riwayat seminggu terakhir' },
+                { id: '30d', title: '1 Bulan Terakhir (30 Hari)', desc: 'Akumulasi riwayat sebulan terakhir' },
+              ].map((opt) => (
+                <label
+                  key={opt.id}
+                  onClick={() => setCsvRange(opt.id)}
+                  className={`flex items-center justify-between p-3.5 rounded-2xl border-2 cursor-pointer transition ${
+                    csvRange === opt.id
+                      ? 'bg-[#FEF2DC] border-[#9E470E] shadow-sm'
+                      : 'bg-white/60 border-[#F3A831]/30 hover:bg-[#FEF2DC]/60'
+                  }`}
+                >
+                  <div>
+                    <div className="text-sm font-black text-[#3B1E13]">{opt.title}</div>
+                    <div className="text-xs font-semibold text-[#8C3B0B]/80">{opt.desc}</div>
+                  </div>
+                  <input
+                    type="radio"
+                    name="csvRange"
+                    checked={csvRange === opt.id}
+                    onChange={() => setCsvRange(opt.id)}
+                    className="w-4 h-4 accent-[#9E470E] cursor-pointer"
+                  />
+                </label>
+              ))}
+            </div>
+
+            {/* Ringkasan Data Terpilih */}
+            <div className="bg-[#FEF2DC] border border-[#F3A831]/50 rounded-2xl px-4 py-2.5 mb-5 flex justify-between items-center text-xs font-extrabold text-[#692515]">
+              <span>Jumlah Record: {selectedCsvLogs.length} data</span>
+              <span>Total Pakan: {selectedCsvTotalGrams}g</span>
+            </div>
+
+            <button
+              onClick={handleExecuteDownloadCSV}
+              className="w-full bg-[#1E822F] hover:bg-[#166323] text-white py-3 rounded-2xl font-black text-base transition shadow-lg cursor-pointer tracking-wider flex items-center justify-center gap-2"
+            >
+              <span>📥</span> UNDUH FILE CSV
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* ================= POPUP MODAL JADWAL ================= */}
       {isModalOpen && (
         <div className="fixed inset-0 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4 z-50">
           <div className="bg-[#FFF8E7] rounded-3xl p-6 md:p-7 w-full max-w-lg shadow-2xl relative border-4 border-[#F3A831]/30 max-h-[90vh] overflow-y-auto">
-            
-            {/* Tombol Tutup (X) */}
-            <button 
+            <button
               onClick={() => setIsModalOpen(false)}
               className="absolute top-4 right-4 bg-[#E28527] hover:bg-[#c9711c] text-white w-9 h-9 rounded-full font-black text-lg flex items-center justify-center shadow-md transition cursor-pointer z-10"
             >
@@ -403,21 +592,17 @@ export default function Dashboard({ username = "MbahnyaDarus67", onLogout }) {
               Pengaturan Jadwal
             </h2>
 
-            {/* List 4 Sesi Pengaturan */}
             <div className="flex flex-col gap-3 mb-5">
               {tempSchedules.map((session, index) => {
                 const [hh, mm] = session.time.split(':');
                 return (
                   <div key={session.id} className="flex gap-2 md:gap-3 items-center">
-                    
-                    {/* Kotak Sesi + Jam & Menit Dropdown */}
                     <div className={`${session.color} text-white rounded-2xl px-3 md:px-4 py-2.5 flex-1 flex items-center justify-between shadow-md`}>
                       <div className="flex items-center gap-2 min-w-[75px]">
                         <span className="text-xl">{session.icon}</span>
                         <span className="text-xs md:text-sm font-black tracking-wide">{session.name}</span>
                       </div>
 
-                      {/* Select Custom Jam & Menit */}
                       <div className="flex items-center gap-1 bg-black/20 px-2 py-1 rounded-xl border border-white/20">
                         <select
                           value={hh}
@@ -441,47 +626,45 @@ export default function Dashboard({ username = "MbahnyaDarus67", onLogout }) {
                       </div>
                     </div>
 
-                    {/* Kotak Gram Porsi */}
-                    <div className="bg-[#FEF2DC] rounded-2xl px-2 md:px-3 py-2.5 w-24 md:w-28 flex items-center justify-center gap-1 shadow-md border border-[#F3A831]/40">
-                      <input 
-                        type="number" 
-                        value={session.portion} 
+                    <div className="bg-[#FEF2DC] rounded-2xl px-3 py-2.5 w-28 md:w-32 flex items-center justify-center gap-1 shadow-md border border-[#F3A831]/40">
+                      <input
+                        type="number"
+                        min="0"
+                        max="9999"
+                        value={session.portion}
                         onChange={(e) => handlePortionChange(index, e.target.value)}
-                        className="w-10 md:w-12 text-center text-xl md:text-2xl font-black text-[#692515] bg-transparent focus:outline-none"
+                        className="w-16 md:w-20 text-center text-xl md:text-2xl font-black text-[#692515] bg-transparent focus:outline-none"
                       />
                       <span className="text-lg md:text-xl font-bold text-[#692515]">g</span>
                     </div>
-
                   </div>
                 );
               })}
             </div>
 
-            {/* Checkbox "Samakan semua porsi" */}
             <div className="flex items-center gap-3 mb-5 px-1">
-              <input 
-                type="checkbox" 
-                id="equalPortions" 
-                checked={isEqualPortions} 
+              <input
+                type="checkbox"
+                id="equalPortions"
+                checked={isEqualPortions}
                 onChange={handleEqualCheckbox}
                 className="w-5 h-5 accent-[#692515] cursor-pointer rounded"
               />
-              <label 
-                htmlFor="equalPortions" 
+              <label
+                htmlFor="equalPortions"
                 className="text-sm md:text-base font-bold text-[#692515] cursor-pointer select-none"
               >
                 Samakan semua porsi
               </label>
             </div>
 
-            {/* Tombol Simpan & Perbarui */}
-            <button 
+            <button
               onClick={handleSave}
-              className="w-full bg-[#1E822F] hover:bg-[#166323] text-white py-3 rounded-2xl font-black text-lg transition shadow-lg cursor-pointer tracking-wider"
+              disabled={isSavingSchedule}
+              className="w-full bg-[#1E822F] hover:bg-[#166323] text-white py-3 rounded-2xl font-black text-lg transition shadow-lg cursor-pointer tracking-wider disabled:opacity-60"
             >
-              SIMPAN & PERBARUI
+              {isSavingSchedule ? 'MENYIMPAN...' : 'SIMPAN & PERBARUI'}
             </button>
-
           </div>
         </div>
       )}
@@ -518,7 +701,6 @@ export default function Dashboard({ username = "MbahnyaDarus67", onLogout }) {
           </div>
         </div>
       )}
-
     </div>
   );
 }

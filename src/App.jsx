@@ -3,13 +3,19 @@ import AuthForm from "./components/AuthForm";
 import Dashboard from "./components/Dashboard";
 
 export default function App() {
-  const [user, setUser] = useState(null);
+  const [user, setUser] = useState(() => {
+    const savedUser = localStorage.getItem("kira_user");
+    return savedUser ? JSON.parse(savedUser) : null;
+  });
 
   const handleLogin = (userData) => {
+    localStorage.setItem("kira_user", JSON.stringify(userData));
     setUser(userData);
   };
 
   const handleLogout = () => {
+    localStorage.removeItem("kira_user");
+    localStorage.removeItem("kira_token");
     setUser(null);
   };
 
@@ -18,9 +24,10 @@ export default function App() {
       {!user ? (
         <AuthForm onLogin={handleLogin} />
       ) : (
-        <Dashboard 
-          username={user.username} 
-          onLogout={handleLogout} 
+        <Dashboard
+          user={user}
+          username={user.name || user.username}
+          onLogout={handleLogout}
         />
       )}
     </div>

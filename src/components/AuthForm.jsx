@@ -1,9 +1,12 @@
 import { useState } from 'react';
 
+const API_USERS_URL = 'http://localhost:5000/api/users';
+
 export default function AuthForm({ onLogin }) {
   // Mode tampilan: 'login' | 'signup' | 'forgot'
   const [mode, setMode] = useState('login');
-  
+  const [isLoading, setIsLoading] = useState(false);
+
   // INPUT FORM STATE
   const [formData, setFormData] = useState({
     fullName: '',
@@ -12,7 +15,6 @@ export default function AuthForm({ onLogin }) {
     confirmPassword: '',
   });
 
-  // INPUT FORM STATE CHANGE
   const handleChange = (e) => {
     setFormData({
       ...formData,
@@ -20,47 +22,100 @@ export default function AuthForm({ onLogin }) {
     });
   };
 
-  // SUBMIT FORM
-  const handleSubmit = (e) => {
+  const handleSubmit = async (e) => {
     e.preventDefault();
 
     // Mode Lupa Kata Sandi
     if (mode === 'forgot') {
-      console.log('Sending reset link to:', formData.email);
       alert(`Instruksi reset kata sandi telah dikirim ke ${formData.email}!`);
       setMode('login');
       return;
     }
 
-    // Mode Login
-    if (mode === 'login') {
-      console.log('Logging in with:', { email: formData.email, password: formData.password });
-      alert('Berhasil Login!');
-      
-      if (onLogin) {
-        const usernameFromEmail = formData.email.split('@')[0];
-        onLogin({ email: formData.email, username: usernameFromEmail });
+    setIsLoading(true);
+
+    try {
+      // Mode Login
+      if (mode === 'login') {
+        const response = await fetch(`${API_USERS_URL}/login`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            username: formData.email,
+            password: formData.password,
+          }),
+        });
+
+        const result = await response.json();
+
+        if (!response.ok || !result.success) {
+          alert(result.message || 'Email atau kata sandi salah!');
+          return;
+        }
+
+        localStorage.setItem('kira_token', result.token);
+        if (onLogin) {
+          onLogin(result.user);
+        }
       }
-    } 
-    // Mode Daftar
-    else if (mode === 'signup') {
-      if (formData.password !== formData.confirmPassword) {
-        alert('Password dan Konfirmasi Password tidak cocok!');
-        return;
+      // Mode Daftar (Register lalu otomatis Login)
+      else if (mode === 'signup') {
+        if (formData.password !== formData.confirmPassword) {
+          alert('Password dan Konfirmasi Password tidak cocok!');
+          return;
+        }
+
+        const regResponse = await fetch(`${API_USERS_URL}/register`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            username: formData.email,
+            password: formData.password,
+            name: formData.fullName,
+            phoneNumber: '-',
+          }),
+        });
+
+        const regResult = await regResponse.json();
+
+        if (!regResponse.ok || !regResult.success) {
+          alert(regResult.message || regResult.error || 'Gagal mendaftar!');
+          return;
+        }
+
+        // Otomatis login setelah registrasi berhasil agar mendapat token & user.id
+        const loginResponse = await fetch(`${API_USERS_URL}/login`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            username: formData.email,
+            password: formData.password,
+          }),
+        });
+
+        const loginResult = await loginResponse.json();
+        if (loginResponse.ok && loginResult.success) {
+          localStorage.setItem('kira_token', loginResult.token);
+          alert('Berhasil Mendaftar!');
+          if (onLogin) {
+            onLogin(loginResult.user);
+          }
+        } else {
+          alert('Registrasi berhasil! Silakan masuk menggunakan akun Anda.');
+          setMode('login');
+        }
       }
-      console.log('Signing up with:', formData);
-      alert('Berhasil Mendaftar!');
-      
-      if (onLogin) {
-        onLogin({ email: formData.email, username: formData.fullName || formData.email.split('@')[0] });
-      }
+    } catch (error) {
+      console.error('Auth error:', error);
+      alert('Gagal terhubung ke server backend (pastikan localhost:5000 aktif).');
+    } finally {
+      setIsLoading(false);
     }
   };
 
   return (
     <div className="min-h-screen bg-checkerboard text-[#692515] flex items-center justify-center p-4">
       <div className="bg-[#FEF2DC] p-8 rounded-2xl shadow-xl w-full max-w-md">
-        
         {/* Header Form */}
         <div className="text-center mb-8">
           <h2 className="text-3xl font-bold text-[#3B1A13]">
@@ -77,8 +132,6 @@ export default function AuthForm({ onLogin }) {
 
         {/* LOGIN / SIGNUP / FORGOT FORM */}
         <form onSubmit={handleSubmit} className="space-y-4">
-          
-          {/* FULL NAME INPUT (hanya untuk signup) */}
           {mode === 'signup' && (
             <div>
               <label className="block text-sm font-medium text-[#B15406] mb-1">
@@ -96,7 +149,6 @@ export default function AuthForm({ onLogin }) {
             </div>
           )}
 
-          {/* INPUT EMAIL (semua mode) */}
           <div>
             <label className="block text-sm font-medium text-[#B15406] mb-1">
               Alamat Email
@@ -112,7 +164,6 @@ export default function AuthForm({ onLogin }) {
             />
           </div>
 
-          {/* INPUT PASSWORD (login & signup saja) */}
           {mode !== 'forgot' && (
             <div>
               <label className="block text-sm font-medium text-[#B15406] mb-1">
@@ -130,7 +181,6 @@ export default function AuthForm({ onLogin }) {
             </div>
           )}
 
-          {/* INPUT PASSWORD CONFIRMATION (hanya untuk signup) */}
           {mode === 'signup' && (
             <div>
               <label className="block text-sm font-medium text-[#B15406] mb-1">
@@ -148,7 +198,6 @@ export default function AuthForm({ onLogin }) {
             </div>
           )}
 
-          {/* FORGOT PASSWORD LINK (hanya untuk login) */}
           {mode === 'login' && (
             <div className="flex justify-end">
               <button
@@ -161,14 +210,18 @@ export default function AuthForm({ onLogin }) {
             </div>
           )}
 
-          {/* SUBMIT BUTTON */}
           <button
             type="submit"
-            className="w-full bg-[#F8B32A] text-white py-2 rounded-lg font-semibold hover:bg-[#B04F02] transition duration-200 shadow-md hover:shadow-lg mt-2"
+            disabled={isLoading}
+            className="w-full bg-[#F8B32A] text-white py-2 rounded-lg font-semibold hover:bg-[#B04F02] transition duration-200 shadow-md hover:shadow-lg mt-2 disabled:opacity-60 cursor-pointer"
           >
-            {mode === 'login' && 'Masuk'}
-            {mode === 'signup' && 'Daftar'}
-            {mode === 'forgot' && 'Kirim Link Reset'}
+            {isLoading
+              ? 'Memproses...'
+              : mode === 'login'
+              ? 'Masuk'
+              : mode === 'signup'
+              ? 'Daftar'
+              : 'Kirim Link Reset'}
           </button>
         </form>
 
@@ -180,7 +233,7 @@ export default function AuthForm({ onLogin }) {
               <button
                 type="button"
                 onClick={() => setMode('signup')}
-                className="text-[#1A6417] font-semibold hover:underline ml-1"
+                className="text-[#1A6417] font-semibold hover:underline ml-1 cursor-pointer"
               >
                 Daftar sekarang
               </button>
@@ -192,7 +245,7 @@ export default function AuthForm({ onLogin }) {
               <button
                 type="button"
                 onClick={() => setMode('login')}
-                className="text-[#1A6417] font-semibold hover:underline ml-1"
+                className="text-[#1A6417] font-semibold hover:underline ml-1 cursor-pointer"
               >
                 Masuk di sini
               </button>
@@ -204,14 +257,13 @@ export default function AuthForm({ onLogin }) {
               <button
                 type="button"
                 onClick={() => setMode('login')}
-                className="text-[#1A6417] font-semibold hover:underline ml-1"
+                className="text-[#1A6417] font-semibold hover:underline ml-1 cursor-pointer"
               >
                 Kembali ke Masuk
               </button>
             </p>
           )}
         </div>
-
       </div>
     </div>
   );
