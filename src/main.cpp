@@ -7,12 +7,12 @@
 #include <time.h>
 #include <ArduinoJson.h>
 #include <Preferences.h>
+#include <WebServer.h>
+#include <WiFiClientSecure.h>
 
 // ----------------------------
-// Definisi WiFi & Server
-String ssid = "Juan";
-String pass = "tanoto1510";
-String serverUrl = "http://nga-untransforming-rick.ngrok-free.dev";
+// Definisi Server
+String serverUrl;
 
 // ----------------------------
 // Definisi Variabel yang boleh diubah
@@ -64,7 +64,7 @@ u_int32_t lastCekJadwal = 0;
 // Pembuatan Objek
 Servo servo;
 VL53L0X sensor;
-WiFiClient client;
+WiFiClientSecure client;
 HTTPClient http;
 struct tm timeinfo;
 struct JadwalPakan {
@@ -74,6 +74,37 @@ struct JadwalPakan {
 JadwalPakan daftarJadwal[MAX_JADWAL];
 Preferences preferences;
 
+
+// ----------------------------
+// Fungsi Parsing Json
+void parseJadwalServer(String jsonPayload) { 
+  JsonDocument doc; 
+  DeserializationError err = deserializeJson(doc, jsonPayload);
+
+  if (!err && doc["success"] == true) { 
+      JsonArray schedules = doc["data"];
+      jumlahJadwal = 0;
+      
+      for (JsonObject sch : schedules){
+          if (jumlahJadwal >= MAX_JADWAL){
+              Serial.println("⚠️ Batas Jadwal sudah tercapai, mengabaikan sisanya");
+              break;
+          }
+
+          String waktu = sch["feedingTime"] | "";
+          if (waktu != "") {
+            daftarJadwal[jumlahJadwal].feedingTime = waktu;
+            daftarJadwal[jumlahJadwal].durationSeconds = sch["durationSeconds"] | 10;
+            jumlahJadwal++;
+          }
+      }
+
+      Serial.printf("✅ Berhasil memuat %d jadwal ke dalam ESP32. \n", jumlahJadwal);
+  }
+  else { 
+      Serial.printf("❌ Gagal parsing JSON jadwal. Error: %s\n", err.c_str()); 
+  }
+}
 
 // ----------------------------
 // Fungsi Servo
@@ -97,19 +128,12 @@ void setRelay(bool state){ // state: HIGH/LOW
   digitalWrite(pin_IN2, state);
 }
 
-void inisiasiRelay(){
-  pinMode(pin_IN1, OUTPUT);
-  pinMode(pin_IN2, OUTPUT);
-  digitalWrite(pin_IN1, HIGH);
-  digitalWrite(pin_IN2, HIGH);
-}
-
 // ----------------------------
 // Fungsi buka tutup Pakan
 void bukaPakan(bool state){ //state: true/false
   if (state){
     setRelay(LOW);
-    setServo(90);
+    setServo(180);
   }
   else{
     setRelay(HIGH);
@@ -194,15 +218,17 @@ void kirimDataSensor(uint16_t jarakMm){
   http.begin(client, url);
 
   http.addHeader("Content-Type", "application/json");
-  http.addHeader("ngrok-skip-browser-warning", "true");
+  //http.addHeader("ngrok-skip-browser-warning", "true");
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
 
-  String jsonData = "{";
-  jsonData += "\"distanceCm\":" + String(jarakCm, 1) + ",";
-  jsonData += "\"remainingPct\":" + String(remainingPct);
-  jsonData += "}";
+  JsonDocument doc;
+  doc["distanceCm"] = round(jarakCm * 10.0) / 10.0;
+  doc["remainingPct"] = remainingPct;
 
-  Serial.println("Data JSON:");
-  Serial.println(jsonData);
+  String jsonData;
+  serializeJson(doc, jsonData);
+
+  Serial.println("Data JSON:" + jsonData);
 
   // Kirim POST
   int httpResponseCode = http.POST(jsonData);
@@ -211,8 +237,7 @@ void kirimDataSensor(uint16_t jarakMm){
   if (httpResponseCode > 0) {
     Serial.printf("HTTP Response Code: %d (Sisa Pakan: %d%%)\n", httpResponseCode, remainingPct);
     String response = http.getString();
-    Serial.println("Response Server:");
-    Serial.println(response);
+    Serial.println("Response Server:" + response);
   }
   else {
     Serial.printf(
@@ -235,21 +260,24 @@ void kirimFeedingLog(String triggerSource, float durationSeconds){
   http.begin(client, url); 
   
   http.addHeader("Content-Type", "application/json"); // Format JSON sesuai ekspektasi logController.js (triggerSource &amp; durationSeconds) 
-  http.addHeader("ngrok-skip-browser-warning", "true");
+  // http.addHeader("ngrok-skip-browser-warning", "true");
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
 
-  String jsonData = "{"; 
-  jsonData += "\"triggerSource\":\"" + triggerSource + "\",";
-  jsonData += "\"durationSeconds\":" + String(durationSeconds); 
-  jsonData += "}"; 
-  
-  int httpResponseCode = http.POST(jsonData); 
-  
-  if (httpResponseCode > 0) { 
+  JsonDocument doc;
+  doc["triggerSource"] = triggerSource;
+  doc["durationSeconds"] = durationSeconds;
+
+  String jsonData;
+  serializeJson(doc, jsonData);
+
+  int httpResponseCode = http.POST(jsonData);
+
+  if (httpResponseCode > 0) {
     Serial.printf("✅ Feeding Log HTTP Response Code: %d\n", httpResponseCode);
   } 
   else {
-     Serial.printf("❌ Gagal kirim Feeding Log. Error: %s\n",
-      http.errorToString(httpResponseCode).c_str());
+    Serial.printf("❌ Gagal kirim Feeding Log. Error: %s\n",
+    http.errorToString(httpResponseCode).c_str());
   }
   http.end();
 }
@@ -260,7 +288,8 @@ void cekJadwalServer() {
   String url = serverUrl + "/api/schedules"; 
   
   http.begin(client, url); 
-  http.addHeader("ngrok-skip-browser-warning", "true");
+  // http.addHeader("ngrok-skip-browser-warning", "true");
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
 
   int httpResponseCode = http.GET(); 
   if (httpResponseCode == 200) { 
@@ -284,11 +313,67 @@ void cekJadwalServer() {
 
 // ----------------------------
 // Inisiasi WiFi
+void jalankanPortalAP() {
+  WebServer server(80);
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP("KIRA-Feeder-Setup", "");
+  Serial.printf("IP Address: %s\n", WiFi.softAPIP().toString().c_str());
+  // Halaman form HTML sangat ringkas
+  server.on("/", HTTP_GET, [&]() {
+    String html = "<html><body style='font-family:sans-serif;max-width:320px;margin:auto;padding:20px;'>"
+                  "<h3>Setup KIRA Feeder</h3>"
+                  "<form action='/save' method='POST'>"
+                  "SSID WiFi:<br><input name='s' required style='width:100%;margin-bottom:10px;'><br>"
+                  "Password WiFi:<br><input name='p' type='password' style='width:100%;margin-bottom:10px;'><br>"
+                  "Server URL:<br><input name='u' value='" + serverUrl + "' required style='width:100%;margin-bottom:15px;'><br>"
+                  "<button type='submit' style='width:100%; padding:10px;'>Simpan & Restart</button>"
+                  "</form></body></html>";
+    server.send(200, "text/html", html);
+  });
+
+  // Simpan ke Preferences dan restart
+  server.on("/save", HTTP_POST, [&]() {
+    preferences.putString("ssid", server.arg("s"));
+    preferences.putString("pass", server.arg("p"));
+    String urlBaru = server.arg("u");
+    urlBaru.trim();
+    while (urlBaru.endsWith("/")) { urlBaru.remove(urlBaru.length() - 1); } // Hapus trailing slash
+    preferences.putString("serverUrl", urlBaru);
+
+    server.send(200, "text/html", "<h3>Tersimpan! ESP32 sedang restart...</h3>");
+    delay(1500);
+    ESP.restart();
+  });
+
+  server.begin();
+  unsigned long waktuMulaiAP = millis();
+  // Tunggu maksimal 3 menit (180 detik)
+  while (millis() - waktuMulaiAP < 180000) {
+    server.handleClient();
+    delay(5);
+  }
+  ESP.restart();
+}
+
 void inisiasiWifi(){
-    WiFi.mode(WIFI_OFF);
-    WiFi.mode(WIFI_STA);
-    WiFi.begin(ssid.c_str(),pass.c_str());
-    WiFi.setAutoReconnect(true);
+  if (digitalRead(pin_Button) == HIGH) {
+    Serial.println("🔄 Tombol ditekan saat boot! Mereset WiFi...");
+    preferences.remove("ssid");
+    preferences.remove("pass");
+    delay(1000);
+  }
+
+  String savedSsid = preferences.getString("ssid", "");
+  String savedPass = preferences.getString("pass", "");
+
+  if (savedSsid == "") {
+    jalankanPortalAP();
+    return;
+  }
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(savedSsid.c_str(), savedPass.c_str());
+  WiFi.setAutoReconnect(true);
 }
 
 // ----------------------------
@@ -306,31 +391,6 @@ String getwaktuLokal(){
 }
 
 // ----------------------------
-// Fungsi Parsing Json
-void parseJadwalServer(String jsonPayload) { 
-    DynamicJsonDocument doc(1024); 
-    DeserializationError err = deserializeJson(doc, jsonPayload);
-
-    if (!err && doc["success"] == true) { 
-        JsonArray schedules = doc["data"].as<JsonArray>();
-        jumlahJadwal = 0;
-        
-        for (JsonObject sch : schedules){
-            if (jumlahJadwal >= MAX_JADWAL){
-                Serial.println("⚠️ Batas Jadwal sudah tercapai, mengabaikan sisanya");
-                break;
-            }
-
-            daftarJadwal[jumlahJadwal].feedingTime = sch["feedingTime"].as<String>();
-            daftarJadwal[jumlahJadwal].durationSeconds = sch["durationSeconds"] | 10;
-            jumlahJadwal++;
-        }
-
-        Serial.printf("✅ Berhasil memuat %d jadwal ke dalam ESP32. \n", jumlahJadwal);
-    }
-}
-
-// ----------------------------
 void setup(){
   // Begin
   Serial.begin(115200);
@@ -338,6 +398,7 @@ void setup(){
 
   // Inisiasi Preference
   preferences.begin("feeder", false); 
+  serverUrl = preferences.getString("serverUrl", "");
 
   jsonJadwalLama = preferences.getString("schedules", ""); 
   if (jsonJadwalLama.length() > 0) { 
@@ -348,6 +409,7 @@ void setup(){
     Serial.println("ℹ️ Belum ada jadwal tersimpan di Preferences.");
   }
 
+  client.setInsecure(); // Nonaktifkan verifikasi sertifikat SSL (untuk ngrok atau self-signed)
 
   // Inisiasi WiFi
   inisiasiWifi();
@@ -357,10 +419,12 @@ void setup(){
   pinMode(pinXSHUTSensor,OUTPUT);
   pinMode(pin_Button, INPUT_PULLDOWN);
 
-  // Panggil Fungsi untuk Setup
-  Serial.println("Mencoba Inisiasi Relay, Servo, Sensor");
+  pinMode(pin_IN1, OUTPUT);
+  pinMode(pin_IN2, OUTPUT);
+  digitalWrite(pin_IN1, HIGH);
+  digitalWrite(pin_IN2, HIGH);
 
-  inisiasiRelay();
+  // Panggil Fungsi untuk Setup
   inisiasiServo();
   inisiasiSensor();
 
