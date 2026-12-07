@@ -9,20 +9,34 @@
 #include <Preferences.h>
 #include <WebServer.h>
 #include <WiFiClientSecure.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/queue.h"
+#include "freertos/semphr.h"
 
 // ----------------------------
 // Definisi Server
-String serverUrl;
+String serverUrl; // dibaca dari Preferences di setup(), setelah itu hanya dibaca
 
 // ----------------------------
 // Definisi Variabel yang boleh diubah
 #define MAX_JADWAL 3
 #define intervalbacaSensor 1000
+#define intervalKirimData 10000
 #define delayLoop 250
 #define intervalCekJadwal 30000
 #define durasiBukaManual 10000
 #define JARAK_KOSONG_CM 20.0
 #define JARAK_PENUH_CM 3.0
+
+// Pengaturan HTTP
+// Timeout boleh lebih longgar karena HTTPS lewat internet (handshake TLS lambat)
+// dan sekarang berjalan di task terpisah, jadi tidak menghambat servo/relay.
+#define HTTP_TIMEOUT_MS 4000
+#define BACKOFF_DASAR_MS 5000     // jeda dasar setelah gagal
+#define BACKOFF_MAKS_LEVEL 4      // jeda: 10s, 20s, 40s, 80s, lalu tetap 80s
+#define MAX_LOG_TERTUNDA 10       // feeding log yang disimpan saat server mati
+#define QUEUE_PANJANG 10
 
 // ----------------------------
 // Definisi PIN
@@ -33,87 +47,122 @@ String serverUrl;
 #define pinXSHUTSensor 18
 
 // ----------------------------
-// Definisi konfigurasi NTP 
-const char* ntpServer = "pool.ntp.org"; 
+// Definisi konfigurasi NTP
+const char* ntpServer = "pool.ntp.org";
 const long gmtOffset_sec = 7 * 3600;
-const int daylightOffset_sec = 0; 
+const int daylightOffset_sec = 0;
+
+// ----------------------------
+// Struktur data
+struct JadwalPakan {
+  String feedingTime;
+  int durationSeconds;
+};
+
+// Pesan dari loop() ke task HTTP
+struct Pesan {
+  char jenis;        // 'S' = data sensor, 'F' = feeding log
+  uint16_t jarakMm;  // dipakai jenis 'S'
+  float durasi;      // dipakai jenis 'F' (detik)
+  char src[12];      // dipakai jenis 'F' ("SCHEDULED" / "MANUAL")
+};
 
 // ----------------------------
 // Definisi Global Variabel
 bool sensorTerhubung = true;
 bool sistemTerpicu = false;
-uint16_t pakanJarak = 0;
+volatile uint16_t pakanJarak = 0;
 String waktuTerakhirTerpicu = ""; // Mencegah pakan terpicu berulang di menit yang sama
-String jsonJadwalLama = "";
+String jsonJadwalLama = "";       // hanya diubah di setup() dan taskHttp
 String triggerSourcePakan;
 
 String waktuLokal;
 int jumlahJadwal = 0;
+JadwalPakan daftarJadwal[MAX_JADWAL];
 
-u_int32_t durasiBuka;
+uint32_t durasiBuka = 0;
 
-u_int32_t lastloop = 0;
-u_int32_t lastbacaSensor = 0;
-u_int32_t lastbukaPakan = 0;
-u_int32_t lastinisiasiSensor = 0;
-u_int32_t lastinisiasiWifi = 0;
-u_int32_t lastkirimData = 0;
-u_int32_t lastCekJadwal = 0;
+uint32_t lastloop = 0;
+uint32_t lastbacaSensor = 0;
+uint32_t lastbukaPakan = 0;
+uint32_t lastinisiasiSensor = 0;
+uint32_t lastkirimData = 0;
 
 // ----------------------------
 // Pembuatan Objek
 Servo servo;
 VL53L0X sensor;
-WiFiClientSecure client;
-HTTPClient http;
-struct tm timeinfo;
-struct JadwalPakan {
-    String feedingTime;
-    int durationSeconds;
-}; 
-JadwalPakan daftarJadwal[MAX_JADWAL];
 Preferences preferences;
+struct tm timeinfo;
 
+// PENTING: setelah setup() selesai, client ini HANYA dipakai oleh taskHttp
+WiFiClientSecure client;
+
+QueueHandle_t qKirim;            // antrian loop() -> task HTTP
+SemaphoreHandle_t jadwalMutex;   // melindungi daftarJadwal & jumlahJadwal
 
 // ----------------------------
-// Fungsi Parsing Json
-void parseJadwalServer(String jsonPayload) { 
-  JsonDocument doc; 
+// Fungsi Jadwal (thread-safe)
+bool parseJadwalServer(const String& jsonPayload, JadwalPakan* out, int& n) {
+  JsonDocument doc;
   DeserializationError err = deserializeJson(doc, jsonPayload);
 
-  if (!err && doc["success"] == true) { 
-      JsonArray schedules = doc["data"];
-      jumlahJadwal = 0;
-      
-      for (JsonObject sch : schedules){
-          if (jumlahJadwal >= MAX_JADWAL){
-              Serial.println("⚠️ Batas Jadwal sudah tercapai, mengabaikan sisanya");
-              break;
-          }
+  if (err || !(doc["success"] == true)) {
+    Serial.printf("❌ Gagal parsing JSON jadwal. Error: %s\n", err.c_str());
+    return false;
+  }
 
-          String waktu = sch["feedingTime"] | "";
-          if (waktu != "") {
-            daftarJadwal[jumlahJadwal].feedingTime = waktu;
-            daftarJadwal[jumlahJadwal].durationSeconds = sch["durationSeconds"] | 10;
-            jumlahJadwal++;
-          }
+  JsonArray schedules = doc["data"];
+  n = 0;
+
+  for (JsonObject sch : schedules) {
+    if (n >= MAX_JADWAL) {
+      Serial.println("⚠️ Batas Jadwal sudah tercapai, mengabaikan sisanya");
+      break;
+    }
+
+    String waktu = sch["feedingTime"] | "";
+    if (waktu != "") {
+      out[n].feedingTime = waktu;
+      out[n].durationSeconds = sch["durationSeconds"] | 10;
+      n++;
+    }
+  }
+  return true;
+}
+
+void terapkanJadwal(const JadwalPakan* baru, int n) {
+  xSemaphoreTake(jadwalMutex, portMAX_DELAY);
+  for (int i = 0; i < n; i++) daftarJadwal[i] = baru[i];
+  jumlahJadwal = n;
+  xSemaphoreGive(jadwalMutex);
+  Serial.printf("✅ Berhasil memuat %d jadwal ke dalam ESP32. \n", n);
+}
+
+// Dipanggil dari loop(): cari jadwal yang cocok dengan waktu sekarang
+bool cariJadwalCocok(const String& waktu, uint32_t& durasiMs) {
+  bool cocok = false;
+  if (xSemaphoreTake(jadwalMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+    for (int i = 0; i < jumlahJadwal; i++) {
+      if (daftarJadwal[i].feedingTime == waktu) {
+        durasiMs = (uint32_t)daftarJadwal[i].durationSeconds * 1000; // Konversi detik ke ms
+        cocok = true;
+        break;
       }
-
-      Serial.printf("✅ Berhasil memuat %d jadwal ke dalam ESP32. \n", jumlahJadwal);
+    }
+    xSemaphoreGive(jadwalMutex);
   }
-  else { 
-      Serial.printf("❌ Gagal parsing JSON jadwal. Error: %s\n", err.c_str()); 
-  }
+  return cocok;
 }
 
 // ----------------------------
 // Fungsi Servo
-void setServo(u_int16_t sudut){ // sudut 0-180
+void setServo(uint16_t sudut) { // sudut 0-180
   servo.write(sudut);
   Serial.printf("Servo Gerak ke: %do\n", sudut);
 }
 
-void inisiasiServo(){
+void inisiasiServo() {
   servo.setPeriodHertz(50);
   servo.attach(pin_Servo, 500, 2400);
   servo.write(0);
@@ -122,7 +171,7 @@ void inisiasiServo(){
 
 // ----------------------------
 // Fungsi Relay
-void setRelay(bool state){ // state: HIGH/LOW
+void setRelay(bool state) { // state: HIGH/LOW
   Serial.printf("Relay berada pada posisi %d\n", state);
   digitalWrite(pin_IN1, state);
   digitalWrite(pin_IN2, state);
@@ -130,12 +179,11 @@ void setRelay(bool state){ // state: HIGH/LOW
 
 // ----------------------------
 // Fungsi buka tutup Pakan
-void bukaPakan(bool state){ //state: true/false
-  if (state){
+void bukaPakan(bool state) { // state: true/false
+  if (state) {
     setRelay(LOW);
     setServo(180);
-  }
-  else{
+  } else {
     setRelay(HIGH);
     setServo(0);
   }
@@ -143,51 +191,38 @@ void bukaPakan(bool state){ //state: true/false
 
 // ----------------------------
 // Fungsi Sensor VL53L0X
-void inisiasiSensor(){
+void inisiasiSensor() {
   sensor.setTimeout(50);
   sensor.stopContinuous();
   digitalWrite(pinXSHUTSensor, LOW);
   delay(10);
-  digitalWrite(pinXSHUTSensor,HIGH);
+  digitalWrite(pinXSHUTSensor, HIGH);
   delay(10);
 
   if (!sensor.init()) {
-      Serial.println("Gagal menemukan sensor VL53 saat booting.");
-      sensorTerhubung = false;
-  }
-  else{
-      Serial.println("Sensor Berhasil Booting");
-      sensor.startContinuous();
-      sensorTerhubung = true;
+    Serial.println("Gagal menemukan sensor VL53 saat booting.");
+    sensorTerhubung = false;
+  } else {
+    Serial.println("Sensor Berhasil Booting");
+    sensor.startContinuous();
+    sensorTerhubung = true;
   }
 }
 
-void bacaSensor(){
+void bacaSensor() {
   if (sensorTerhubung) {
     uint16_t measure = sensor.readRangeContinuousMillimeters();
-    if (measure <= 2000){
+    if (measure <= 2000) {
       pakanJarak = measure;
       Serial.printf("Jarak : %d mm\n", pakanJarak);
+    } else if (measure >= 65535) {
+      Serial.printf("TIMEOUT, ada kabel lepas di sensor. Kode:%d\n", measure);
+      sensorTerhubung = false;
+    } else if (measure >= 8190) {
+      Serial.printf("OUT OF RANGE. Kode:%d\n", measure);
     }
-
-    else if (measure >= 65535){
-      Serial.printf(
-        "TIMEOUT, ada kabel lepas di sensor. Kode:%d\n",
-        measure
-      );
-      sensorTerhubung=false;
-    }
-
-    else if (measure >= 8190){
-      Serial.printf(
-        "OUT OF RANGE. Kode:%d\n",
-        measure
-      );
-    }
-  }
-
-  else {
-    if (millis()-lastinisiasiSensor >= 10000){
+  } else {
+    if (millis() - lastinisiasiSensor >= 10000) {
       lastinisiasiSensor = millis();
       Serial.println("Mencoba Reconnect Sensor...");
       inisiasiSensor();
@@ -195,31 +230,55 @@ void bacaSensor(){
   }
 }
 
-// ----------------------------
-// Fungsi kirim dan get ke Backend
-void kirimDataSensor(uint16_t jarakMm){
-  // Pastikan WiFi tersambung
-  if (WiFi.status() != WL_CONNECTED) {
-    Serial.println("WiFi belum tersambung. Data tidak dikirim.");
+// ============================================================
+// BAGIAN HTTP -- semua fungsi di bawah ini HANYA dipanggil
+// dari taskHttp (core 0), tidak pernah dari loop().
+// ============================================================
+
+// Backoff: hanya dipakai oleh taskHttp, jadi tidak perlu mutex
+uint32_t serverRetryAt = 0;
+uint8_t gagalBeruntun = 0;
+
+bool serverBolehDicoba() {
+  return serverUrl.length() > 0 &&
+         WiFi.status() == WL_CONNECTED &&
+         (int32_t)(millis() - serverRetryAt) >= 0;
+}
+
+void catatHasil(bool ok) {
+  if (ok) {
+    if (gagalBeruntun > 0) Serial.println("🟢 Server kembali terjangkau.");
+    gagalBeruntun = 0;
     return;
   }
+  if (gagalBeruntun < BACKOFF_MAKS_LEVEL) gagalBeruntun++;
+  uint32_t jeda = (uint32_t)BACKOFF_DASAR_MS << gagalBeruntun;
+  serverRetryAt = millis() + jeda;
+  Serial.printf("🔴 Server tidak terjangkau. Coba lagi %lu detik lagi.\n", jeda / 1000UL);
+}
 
+// Siapkan koneksi HTTP dengan timeout
+void siapkanHttp(HTTPClient& http, const String& url) {
+  http.setConnectTimeout(HTTP_TIMEOUT_MS);
+  http.setTimeout(HTTP_TIMEOUT_MS);
+  http.begin(client, url);
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  // http.addHeader("ngrok-skip-browser-warning", "true");
+}
+
+// return true kalau server memberi respons (kode > 0)
+bool kirimDataSensor(uint16_t jarakMm) {
   float jarakCm = jarakMm / 10.0;
 
   int remainingPct = map(jarakCm, JARAK_KOSONG_CM, JARAK_PENUH_CM, 0, 100);
   remainingPct = constrain(remainingPct, 0, 100); // Kunci agar nilainya selalu 0% - 100%
 
   String url = serverUrl + "/api/logs/telemetry";
+  Serial.println("Mengirim data ke: " + url);
 
-  Serial.println("Mengirim data ke:");
-  Serial.println(url);
-
-  // Mulai HTTP connection
-  http.begin(client, url);
-
+  HTTPClient http;
+  siapkanHttp(http, url);
   http.addHeader("Content-Type", "application/json");
-  //http.addHeader("ngrok-skip-browser-warning", "true");
-  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
 
   JsonDocument doc;
   doc["distanceCm"] = round(jarakCm * 10.0) / 10.0;
@@ -227,88 +286,139 @@ void kirimDataSensor(uint16_t jarakMm){
 
   String jsonData;
   serializeJson(doc, jsonData);
-
   Serial.println("Data JSON:" + jsonData);
 
-  // Kirim POST
-  int httpResponseCode = http.POST(jsonData);
-
-  // Cek hasil
-  if (httpResponseCode > 0) {
-    Serial.printf("HTTP Response Code: %d (Sisa Pakan: %d%%)\n", httpResponseCode, remainingPct);
+  int code = http.POST(jsonData);
+  if (code > 0) {
+    Serial.printf("HTTP Response Code: %d (Sisa Pakan: %d%%)\n", code, remainingPct);
     String response = http.getString();
     Serial.println("Response Server:" + response);
+  } else {
+    Serial.printf("Gagal mengirim HTTP. Error: %s\n", http.errorToString(code).c_str());
   }
-  else {
-    Serial.printf(
-      "Gagal mengirim HTTP. Error: %s\n",
-      http.errorToString(httpResponseCode).c_str()
-    );
-  }
-  // Tutup koneksi HTTP
   http.end();
+  return code > 0;
 }
 
-void kirimFeedingLog(String triggerSource, float durationSeconds){
-  if (WiFi.status() != WL_CONNECTED) { 
-    Serial.println("WiFi belum tersambung. Log feeding tidak dikirim."); 
-    return; 
-  }
-
+bool kirimFeedingLog(const Pesan& p) {
   String url = serverUrl + "/api/logs/feeding-event";
 
-  http.begin(client, url); 
-  
-  http.addHeader("Content-Type", "application/json"); // Format JSON sesuai ekspektasi logController.js (triggerSource &amp; durationSeconds) 
-  // http.addHeader("ngrok-skip-browser-warning", "true");
-  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  HTTPClient http;
+  siapkanHttp(http, url);
+  http.addHeader("Content-Type", "application/json"); // Format JSON sesuai ekspektasi logController.js
 
   JsonDocument doc;
-  doc["triggerSource"] = triggerSource;
-  doc["durationSeconds"] = durationSeconds;
+  doc["triggerSource"] = p.src;
+  doc["durationSeconds"] = p.durasi;
 
   String jsonData;
   serializeJson(doc, jsonData);
 
-  int httpResponseCode = http.POST(jsonData);
-
-  if (httpResponseCode > 0) {
-    Serial.printf("✅ Feeding Log HTTP Response Code: %d\n", httpResponseCode);
-  } 
-  else {
-    Serial.printf("❌ Gagal kirim Feeding Log. Error: %s\n",
-    http.errorToString(httpResponseCode).c_str());
+  int code = http.POST(jsonData);
+  if (code > 0) {
+    Serial.printf("✅ Feeding Log HTTP Response Code: %d\n", code);
+  } else {
+    Serial.printf("❌ Gagal kirim Feeding Log. Error: %s\n", http.errorToString(code).c_str());
   }
   http.end();
+  return code > 0;
 }
 
-void cekJadwalServer() { 
-  if (WiFi.status() != WL_CONNECTED) return; 
+bool cekJadwalServer() {
+  String url = serverUrl + "/api/schedules";
 
-  String url = serverUrl + "/api/schedules"; 
-  
-  http.begin(client, url); 
-  // http.addHeader("ngrok-skip-browser-warning", "true");
-  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  HTTPClient http;
+  siapkanHttp(http, url);
 
-  int httpResponseCode = http.GET(); 
-  if (httpResponseCode == 200) { 
-    String payloadBaru = http.getString(); 
-    if (payloadBaru != jsonJadwalLama){
-      Serial.println("🔄 Perubahan jadwal terdeteksi! Memperbarui Preferences (Flash)...");
-      jsonJadwalLama = payloadBaru;
-
-      preferences.putString("schedules", payloadBaru);
-      parseJadwalServer(payloadBaru);
+  int code = http.GET();
+  if (code == 200) {
+    String payloadBaru = http.getString();
+    if (payloadBaru != jsonJadwalLama) {
+      JadwalPakan baru[MAX_JADWAL];
+      int n = 0;
+      if (parseJadwalServer(payloadBaru, baru, n)) {
+        Serial.println("🔄 Perubahan jadwal terdeteksi! Memperbarui Preferences (Flash)...");
+        jsonJadwalLama = payloadBaru;
+        preferences.putString("schedules", payloadBaru);
+        terapkanJadwal(baru, n);
+      }
     }
-    else{
-      // Serial.println("Tidak ada perubahan");
+  } else if (code > 0) {
+    Serial.printf("❌ Gagal mengambil jadwal. HTTP Code: %d\n", code);
+  } else {
+    Serial.printf("❌ Gagal mengambil jadwal. Error: %s\n", http.errorToString(code).c_str());
+  }
+  http.end();
+  return code > 0;
+}
+
+// Feeding log yang gagal terkirim ditampung di sini lalu dicoba lagi
+Pesan logTertunda[MAX_LOG_TERTUNDA];
+int jumlahLogTertunda = 0;
+
+void simpanLogTertunda(const Pesan& p) {
+  if (jumlahLogTertunda >= MAX_LOG_TERTUNDA) {
+    // Penuh: buang yang paling lama
+    for (int i = 1; i < MAX_LOG_TERTUNDA; i++) logTertunda[i - 1] = logTertunda[i];
+    jumlahLogTertunda--;
+  }
+  logTertunda[jumlahLogTertunda++] = p;
+}
+
+void kirimLogTertunda() {
+  if (jumlahLogTertunda == 0 || !serverBolehDicoba()) return;
+
+  bool ok = kirimFeedingLog(logTertunda[0]);
+  catatHasil(ok);
+  if (ok) {
+    for (int i = 1; i < jumlahLogTertunda; i++) logTertunda[i - 1] = logTertunda[i];
+    jumlahLogTertunda--;
+  }
+}
+
+// Task utama HTTP: tidur sampai ada pesan, lalu kirim
+void taskHttp(void*) {
+  Pesan p;
+  uint32_t lastCek = millis() - intervalCekJadwal; // cek jadwal langsung di awal
+
+  for (;;) {
+    // 1. Ambil pesan dari loop() (tunggu maks 200 ms)
+    if (xQueueReceive(qKirim, &p, pdMS_TO_TICKS(200)) == pdTRUE) {
+      if (p.jenis == 'S') {
+        // Data sensor boleh dibuang kalau server sedang tidak bisa dijangkau
+        if (serverBolehDicoba()) catatHasil(kirimDataSensor(p.jarakMm));
+      } else if (p.jenis == 'F') {
+        // Feeding log penting: simpan dulu, kirim lewat kirimLogTertunda()
+        simpanLogTertunda(p);
+      }
+    }
+
+    // 2. Kirim feeding log yang menunggu
+    kirimLogTertunda();
+
+    // 3. Cek jadwal berkala
+    if (millis() - lastCek >= intervalCekJadwal && serverBolehDicoba()) {
+      lastCek = millis();
+      catatHasil(cekJadwalServer());
     }
   }
-  else { 
-    Serial.printf("❌ Gagal mengambil jadwal. HTTP Code: %d\n", httpResponseCode);
-  }
-  http.end(); 
+}
+
+// ----------------------------
+// Fungsi untuk memasukkan pesan ke antrian (tidak pernah menunggu)
+void antrikanSensor(uint16_t jarakMm) {
+  Pesan p = {};
+  p.jenis = 'S';
+  p.jarakMm = jarakMm;
+  if (xQueueSend(qKirim, &p, 0) != pdTRUE) Serial.println("Antrian penuh, data sensor dibuang.");
+}
+
+void antrikanFeedingLog(const String& src, float durasiDetik) {
+  Pesan p = {};
+  p.jenis = 'F';
+  p.durasi = durasiDetik;
+  strncpy(p.src, src.c_str(), sizeof(p.src) - 1);
+  if (xQueueSend(qKirim, &p, 0) != pdTRUE) Serial.println("Antrian penuh, feeding log gagal diantrikan!");
 }
 
 // ----------------------------
@@ -355,7 +465,7 @@ void jalankanPortalAP() {
   ESP.restart();
 }
 
-void inisiasiWifi(){
+void inisiasiWifi() {
   if (digitalRead(pin_Button) == HIGH) {
     Serial.println("🔄 Tombol ditekan saat boot! Mereset WiFi...");
     preferences.remove("ssid");
@@ -378,34 +488,52 @@ void inisiasiWifi(){
 
 // ----------------------------
 // Fungsi Pewaktuan
-String getwaktuLokal(){
-    if(!getLocalTime(&timeinfo)){
-        Serial.println("Gagal mendapatkan waktu NTP Server");
-        return "";
+String getwaktuLokal() {
+  // Timeout 10 ms (default-nya 5000 ms, itu yang bikin loop macet saat WiFi mati)
+  if (!getLocalTime(&timeinfo, 10)) {
+    static uint32_t lastWarn = 0;
+    if (millis() - lastWarn >= 10000) {
+      lastWarn = millis();
+      Serial.println("Waktu NTP belum tersedia");
     }
+    return "";
+  }
 
-    char timeFormatted[6];
-    strftime(timeFormatted, sizeof(timeFormatted), "%H:%M", &timeinfo);
-
-    return String(timeFormatted);
+  char timeFormatted[6];
+  strftime(timeFormatted, sizeof(timeFormatted), "%H:%M", &timeinfo);
+  return String(timeFormatted);
 }
 
 // ----------------------------
-void setup(){
+void setup() {
   // Begin
   Serial.begin(115200);
   Wire.begin();
 
+  // Objek FreeRTOS harus dibuat sebelum dipakai
+  jadwalMutex = xSemaphoreCreateMutex();
+  qKirim = xQueueCreate(QUEUE_PANJANG, sizeof(Pesan));
+
+  // Inisiasi Pin (sebelum WiFi, karena inisiasiWifi() membaca tombol)
+  pinMode(pinXSHUTSensor, OUTPUT);
+  pinMode(pin_Button, INPUT_PULLDOWN);
+
+  pinMode(pin_IN1, OUTPUT);
+  pinMode(pin_IN2, OUTPUT);
+  digitalWrite(pin_IN1, HIGH);
+  digitalWrite(pin_IN2, HIGH);
+
   // Inisiasi Preference
-  preferences.begin("feeder", false); 
+  preferences.begin("feeder", false);
   serverUrl = preferences.getString("serverUrl", "");
 
-  jsonJadwalLama = preferences.getString("schedules", ""); 
-  if (jsonJadwalLama.length() > 0) { 
-    Serial.println("📂 Memuat jadwal cadangan dari Preferences (Flash)..."); 
-    parseJadwalServer(jsonJadwalLama); 
-  }
-  else {
+  jsonJadwalLama = preferences.getString("schedules", "");
+  if (jsonJadwalLama.length() > 0) {
+    Serial.println("📂 Memuat jadwal cadangan dari Preferences (Flash)...");
+    JadwalPakan cadangan[MAX_JADWAL];
+    int n = 0;
+    if (parseJadwalServer(jsonJadwalLama, cadangan, n)) terapkanJadwal(cadangan, n);
+  } else {
     Serial.println("ℹ️ Belum ada jadwal tersimpan di Preferences.");
   }
 
@@ -415,76 +543,67 @@ void setup(){
   inisiasiWifi();
   configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
 
-  // Inisiasi Pin
-  pinMode(pinXSHUTSensor,OUTPUT);
-  pinMode(pin_Button, INPUT_PULLDOWN);
-
-  pinMode(pin_IN1, OUTPUT);
-  pinMode(pin_IN2, OUTPUT);
-  digitalWrite(pin_IN1, HIGH);
-  digitalWrite(pin_IN2, HIGH);
-
   // Panggil Fungsi untuk Setup
   inisiasiServo();
   inisiasiSensor();
+
+  // Jalankan task HTTP di core 0 (loop() berjalan di core 1).
+  // Stack besar (16 KB) karena TLS/HTTPS butuh banyak stack.
+  xTaskCreatePinnedToCore(taskHttp, "http", 16384, NULL, 1, NULL, 0);
 
   Serial.println("Inisiasi Selesai");
 }
 
 // ----------------------------
-void loop(){
+void loop() {
   // Baca Sensor
-  if (millis() - lastbacaSensor >= intervalbacaSensor){
+  if (millis() - lastbacaSensor >= intervalbacaSensor) {
     lastbacaSensor = millis();
     bacaSensor();
   }
 
-  // kirim data sensor
-  if (millis() - lastkirimData >= 10000){
+  // Kirim data sensor (hanya memasukkan ke antrian, tidak menunggu jaringan)
+  if (millis() - lastkirimData >= intervalKirimData) {
     lastkirimData = millis();
-    kirimDataSensor(pakanJarak);
-    Serial.println("Mengirim Data Sensor");
+    antrikanSensor(pakanJarak);
   }
-  
-  // minta jadwal ke backend
-  if (millis() - lastCekJadwal >= intervalCekJadwal){ 
-    lastCekJadwal = millis(); 
-    cekJadwalServer(); 
-  }
-  
+
   // main loop
-  if (millis() - lastloop >= delayLoop)
-  {
+  if (millis() - lastloop >= delayLoop) {
     lastloop = millis();
+
+    // Penutupan Pakan -- dicek PALING DULU supaya tidak pernah terlambat
+    if (sistemTerpicu && (millis() - lastbukaPakan >= durasiBuka)) {
+      sistemTerpicu = false;
+      bukaPakan(false);
+      antrikanFeedingLog(triggerSourcePakan, durasiBuka / 1000.0);
+    }
+
     waktuLokal = getwaktuLokal();
 
     // Pemicu: Jadwal
     if (waktuLokal != "" && !sistemTerpicu) {
-        bool jadwalCocok = false;
+      uint32_t durasiJadwal = 0;
 
-        for (int i = 0; i < jumlahJadwal; i++) {
-            if(daftarJadwal[i].feedingTime == waktuLokal){
-                if (waktuTerakhirTerpicu != waktuLokal){
-                    waktuTerakhirTerpicu = waktuLokal;
-                    triggerSourcePakan = "SCHEDULED";
-                    durasiBuka = daftarJadwal[i].durationSeconds * 1000; // Konversi detik ke ms
+      if (cariJadwalCocok(waktuLokal, durasiJadwal)) {
+        if (waktuTerakhirTerpicu != waktuLokal) {
+          waktuTerakhirTerpicu = waktuLokal;
+          triggerSourcePakan = "SCHEDULED";
+          durasiBuka = durasiJadwal;
 
-                    bukaPakan(true);
-                    lastbukaPakan = millis();
-                    sistemTerpicu = true;
-                    Serial.printf("⏰ Pakan Otomatis Terpicu pada Jadwal [%s]!\n", waktuLokal.c_str());
-                }
-                jadwalCocok = true;
-                break;
-            }
+          bukaPakan(true);
+          lastbukaPakan = millis();
+          sistemTerpicu = true;
+          Serial.printf("⏰ Pakan Otomatis Terpicu pada Jadwal [%s]!\n", waktuLokal.c_str());
         }
-
-        // Jika di menit ini tidak ada jadwal yang cocok, reset pembatas menit 
-        if (!jadwalCocok) { waktuTerakhirTerpicu = ""; }
+      } else {
+        // Di menit ini tidak ada jadwal yang cocok, reset pembatas menit
+        waktuTerakhirTerpicu = "";
+      }
     }
-    
+
     // Pemicu: Button
-    if (digitalRead(pin_Button) && !sistemTerpicu){
+    if (digitalRead(pin_Button) && !sistemTerpicu) {
       triggerSourcePakan = "MANUAL";
       durasiBuka = durasiBukaManual;
       bukaPakan(true);
@@ -492,14 +611,8 @@ void loop(){
       lastbukaPakan = millis();
       sistemTerpicu = true;
       Serial.println("Tombol fisik ditekan");
-
-    }
-
-    // Penutupan Pakan & kirim Log 
-    if ((millis() - lastbukaPakan >= durasiBuka) && sistemTerpicu){
-      sistemTerpicu = false;
-      bukaPakan(false);
-      kirimFeedingLog(triggerSourcePakan, durasiBuka/1000.0);
     }
   }
+
+  vTaskDelay(pdMS_TO_TICKS(5)); // beri napas ke scheduler
 }
