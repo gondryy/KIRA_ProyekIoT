@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback } from 'react';
 
-const API_BASE_URL = 'http://localhost:5000/api';
+const API_BASE_URL = 'https://kiraprojectiot.onrender.com';
 
 // Konstanta kalibrasi mekanik (ubah sesuai kapasitas wadah & kecepatan auger)
 const MAX_CAPACITY_GRAMS = 625; // 100% penuh = 625g (80% = 500g)

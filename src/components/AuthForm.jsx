@@ -1,6 +1,6 @@
 import { useState } from 'react';
 
-const API_USERS_URL = 'http://localhost:5000/api/users';
+const API_USERS_URL = 'https://kiraprojectiot.onrender.com';
 
 export default function AuthForm({ onLogin }) {
   // Mode tampilan: 'login' | 'signup' | 'forgot'
@@ -107,7 +107,7 @@ export default function AuthForm({ onLogin }) {
       }
     } catch (error) {
       console.error('Auth error:', error);
-      alert('Gagal terhubung ke server backend (pastikan localhost:5000 aktif).');
+      alert('Gagal terhubung ke server backend (pastikan server backend aktif).');
     } finally {
       setIsLoading(false);
     }
