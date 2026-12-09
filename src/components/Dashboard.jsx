@@ -47,9 +47,10 @@ export default function Dashboard({ user, username = "MbahnyaDarus67", onLogout 
   const [csvRange, setCsvRange] = useState('1d'); // '1d' | '7d' | '30d'
 
   // Ambil daftar jadwal dari Backend
+  // Ambil daftar jadwal dari Backend
   const fetchSchedules = useCallback(async () => {
     try {
-      const response = await fetch(`${API_BASE_URL}/schedules`);
+      const response = await fetch(`${API_BASE_URL}/api/schedules`);
       const result = await response.json();
 
       if (response.ok && result.success && Array.isArray(result.data) && result.data.length > 0) {
@@ -74,7 +75,7 @@ export default function Dashboard({ user, username = "MbahnyaDarus67", onLogout 
   const fetchLogsAndTelemetry = useCallback(async () => {
     try {
       // A. Ambil 1 data sensor laser terbaru
-      const telemetryRes = await fetch(`${API_BASE_URL}/logs?type=TELEMETRY&limit=1`);
+      const telemetryRes = await fetch(`${API_BASE_URL}/api/logs?type=TELEMETRY&limit=1`);
       const telemetryResult = await telemetryRes.json();
 
       if (telemetryRes.ok && telemetryResult.success && telemetryResult.data.length > 0) {
@@ -85,7 +86,7 @@ export default function Dashboard({ user, username = "MbahnyaDarus67", onLogout 
       }
 
       // B. Ambil riwayat pemberian pakan hingga 200 log terakhir (mencakup 1 bulan)
-      const eventRes = await fetch(`${API_BASE_URL}/logs?type=FEEDING_EVENT&limit=200`);
+      const eventRes = await fetch(`${API_BASE_URL}/api/logs?type=FEEDING_EVENT&limit=200`);
       const eventResult = await eventRes.json();
 
       if (eventRes.ok && eventResult.success && Array.isArray(eventResult.data)) {
@@ -301,13 +302,13 @@ export default function Dashboard({ user, username = "MbahnyaDarus67", onLogout 
       const existingIds = schedules.filter((s) => s.dbId).map((s) => s.dbId);
       await Promise.all(
         existingIds.map((id) =>
-          fetch(`${API_BASE_URL}/schedules/${id}`, { method: 'DELETE' })
+          fetch(`${API_BASE_URL}/api/schedules/${id}`, { method: 'DELETE' })
         )
       );
 
       await Promise.all(
         tempSchedules.map((session) =>
-          fetch(`${API_BASE_URL}/schedules`, {
+          fetch(`${API_BASE_URL}/api/schedules`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -318,7 +319,6 @@ export default function Dashboard({ user, username = "MbahnyaDarus67", onLogout 
           })
         )
       );
-
       await fetchSchedules();
       setIsModalOpen(false);
     } catch (error) {
