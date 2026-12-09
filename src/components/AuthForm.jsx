@@ -37,7 +37,7 @@ export default function AuthForm({ onLogin }) {
     try {
       // Mode Login
       if (mode === 'login') {
-        const response = await fetch(`${API_USERS_URL}/login`, {
+        const response = await fetch(`${API_USERS_URL}/api/users/login`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -65,7 +65,7 @@ export default function AuthForm({ onLogin }) {
           return;
         }
 
-        const regResponse = await fetch(`${API_USERS_URL}/register`, {
+        const regResponse = await fetch(`${API_USERS_URL}/api/users/register`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -84,7 +84,7 @@ export default function AuthForm({ onLogin }) {
         }
 
         // Otomatis login setelah registrasi berhasil agar mendapat token & user.id
-        const loginResponse = await fetch(`${API_USERS_URL}/login`, {
+        const loginResponse = await fetch(`${API_USERS_URL}/api/users/login`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
