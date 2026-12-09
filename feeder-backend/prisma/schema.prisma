@@ -7,14 +7,15 @@ datasource db {
 }
 
 model User {
-  id           String     @id @default(uuid())
-  username     String     @unique
+  id           String             @id @default(uuid())
+  username     String             @unique
   passwordHash String
   name         String
   phoneNumber  String
   schedules    Schedule[]
-  createdAt    DateTime   @default(now())
-  updatedAt    DateTime   @updatedAt
+  auditLogs    ScheduleAuditLog[]
+  createdAt    DateTime           @default(now())
+  updatedAt    DateTime           @updatedAt
 }
 
 model Schedule {
@@ -36,4 +37,15 @@ model Log {
   triggerSource   String?
   durationSeconds Float?
   createdAt       DateTime @default(now())
+}
+
+model ScheduleAuditLog {
+  id         String   @id @default(uuid())
+  scheduleId String?
+  userId     String
+  action     String   // "CREATE" | "UPDATE" | "DELETE"
+  detail     String?
+  createdAt  DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 }

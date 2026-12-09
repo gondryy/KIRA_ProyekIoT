@@ -2,7 +2,7 @@ const prisma = require('../config/prisma');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 
-const MAX_USERS = 5;
+const MAX_USERS = 3;
 
 exports.register = async (req, res) => {
   try {
@@ -12,9 +12,10 @@ exports.register = async (req, res) => {
     if (totalUsers >= MAX_USERS) {
       return res.status(403).json({
         success: false,
-        message: 'Batas maksimal 5 user terdaftar sudah tercapai'
+        message: 'Batas maksimal 3 user terdaftar sudah tercapai'
       });
     }
+    // ... sisa logika register tetap sama ...
 
     const existingUser = await prisma.user.findUnique({
       where: { username }
