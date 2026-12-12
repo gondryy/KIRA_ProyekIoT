@@ -75,6 +75,7 @@ volatile uint16_t pakanJarak = 0;
 String waktuTerakhirTerpicu = ""; // Mencegah pakan terpicu berulang di menit yang sama
 String jsonJadwalLama = "";       // hanya diubah di setup() dan taskHttp
 String triggerSourcePakan;
+String deviceKey;
 
 String waktuLokal;
 int jumlahJadwal = 0;
@@ -264,6 +265,7 @@ void siapkanHttp(HTTPClient& http, const String& url) {
   http.begin(client, url);
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
   // http.addHeader("ngrok-skip-browser-warning", "true");
+  http.addHeader("x-device-key", deviceKey);
 }
 
 // return true kalau server memberi respons (kode > 0)
@@ -433,9 +435,10 @@ void jalankanPortalAP() {
     String html = "<html><body style='font-family:sans-serif;max-width:320px;margin:auto;padding:20px;'>"
                   "<h3>Setup KIRA Feeder</h3>"
                   "<form action='/save' method='POST'>"
-                  "SSID WiFi:<br><input name='s' required style='width:100%;margin-bottom:10px;'><br>"
-                  "Password WiFi:<br><input name='p' type='password' style='width:100%;margin-bottom:10px;'><br>"
+                  "SSID WiFi:<br><input name='s' value='" + preferences.getString("ssid", "") + "' required style='width:100%;margin-bottom:10px;'><br>"
+                  "Password WiFi:<br><input name='p' value='" + preferences.getString("pass", "") + "' type='password' style='width:100%;margin-bottom:10px;'><br>"
                   "Server URL:<br><input name='u' value='" + serverUrl + "' required style='width:100%;margin-bottom:15px;'><br>"
+                  "X-Device-Key:<br><input name='k' type='password' placeholder='Kosongkan jika tidak ada perubahan' style='width:100%;margin-bottom:15px;'><br>"
                   "<button type='submit' style='width:100%; padding:10px;'>Simpan & Restart</button>"
                   "</form></body></html>";
     server.send(200, "text/html", html);
@@ -449,6 +452,11 @@ void jalankanPortalAP() {
     urlBaru.trim();
     while (urlBaru.endsWith("/")) { urlBaru.remove(urlBaru.length() - 1); } // Hapus trailing slash
     preferences.putString("serverUrl", urlBaru);
+
+    String deviceKey = server.arg("k");
+    if (deviceKey.length() > 0) {
+      preferences.putString("deviceKey", deviceKey);
+    }
 
     server.send(200, "text/html", "<h3>Tersimpan! ESP32 sedang restart...</h3>");
     delay(1500);
@@ -466,17 +474,11 @@ void jalankanPortalAP() {
 }
 
 void inisiasiWifi() {
-  if (digitalRead(pin_Button) == HIGH) {
-    Serial.println("🔄 Tombol ditekan saat boot! Mereset WiFi...");
-    preferences.remove("ssid");
-    preferences.remove("pass");
-    delay(1000);
-  }
-
   String savedSsid = preferences.getString("ssid", "");
   String savedPass = preferences.getString("pass", "");
 
-  if (savedSsid == "") {
+  if (digitalRead(pin_Button) == HIGH || savedSsid == "") {
+    Serial.println("🔄 Tombol ditekan saat boot! Membuka Portal WiFi...");
     jalankanPortalAP();
     return;
   }
@@ -526,6 +528,7 @@ void setup() {
   // Inisiasi Preference
   preferences.begin("feeder", false);
   serverUrl = preferences.getString("serverUrl", "");
+  deviceKey = preferences.getString("deviceKey", "");
 
   jsonJadwalLama = preferences.getString("schedules", "");
   if (jsonJadwalLama.length() > 0) {
