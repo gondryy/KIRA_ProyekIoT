@@ -25,9 +25,14 @@ String serverUrl; // dibaca dari Preferences di setup(), setelah itu hanya dibac
 #define intervalKirimData 10000
 #define delayLoop 250
 #define intervalCekJadwal 30000
-#define durasiBukaManual 10000
-#define JARAK_KOSONG_CM 20.0
+#define JARAK_KOSONG_CM 30.0
 #define JARAK_PENUH_CM 3.0
+#define Berat_Pakan_Button 400
+#define WAKTU_TOTAL_DETIK 180
+#define WAKTU_AWAL_DETIK 2
+#define WAKTU_BUKA_DETIK 1
+#define WAKTU_AKHIR_DETIK 10
+#define GRAM_PER_BUKA 50
 
 // Pengaturan HTTP
 // Timeout boleh lebih longgar karena HTTPS lewat internet (handshake TLS lambat)
@@ -56,36 +61,37 @@ const int daylightOffset_sec = 0;
 // Struktur data
 struct JadwalPakan {
   String feedingTime;
-  int durationSeconds;
+  uint16_t berat; // sebelumnya: int durationSeconds
 };
 
-// Pesan dari loop() ke task HTTP
 struct Pesan {
   char jenis;        // 'S' = data sensor, 'F' = feeding log
   uint16_t jarakMm;  // dipakai jenis 'S'
-  float durasi;      // dipakai jenis 'F' (detik)
+  uint16_t berat;    // sebelumnya: float durasi
   char src[12];      // dipakai jenis 'F' ("SCHEDULED" / "MANUAL")
+};
+
+struct PerintahPakan {
+  uint16_t gram;
+  char sumber[12];   // "SCHEDULED" / "MANUAL"
 };
 
 // ----------------------------
 // Definisi Global Variabel
 bool sensorTerhubung = true;
-bool sistemTerpicu = false;
 volatile uint16_t pakanJarak = 0;
 String waktuTerakhirTerpicu = ""; // Mencegah pakan terpicu berulang di menit yang sama
 String jsonJadwalLama = "";       // hanya diubah di setup() dan taskHttp
-String triggerSourcePakan;
 String deviceKey;
 
 String waktuLokal;
 int jumlahJadwal = 0;
 JadwalPakan daftarJadwal[MAX_JADWAL];
 
-uint32_t durasiBuka = 0;
+volatile bool pakanSedangBerjalan = false;
 
 uint32_t lastloop = 0;
 uint32_t lastbacaSensor = 0;
-uint32_t lastbukaPakan = 0;
 uint32_t lastinisiasiSensor = 0;
 uint32_t lastkirimData = 0;
 
@@ -100,6 +106,7 @@ struct tm timeinfo;
 WiFiClientSecure client;
 
 QueueHandle_t qKirim;            // antrian loop() -> task HTTP
+QueueHandle_t qPerintahPakan;
 SemaphoreHandle_t jadwalMutex;   // melindungi daftarJadwal & jumlahJadwal
 
 // ----------------------------
@@ -125,7 +132,7 @@ bool parseJadwalServer(const String& jsonPayload, JadwalPakan* out, int& n) {
     String waktu = sch["feedingTime"] | "";
     if (waktu != "") {
       out[n].feedingTime = waktu;
-      out[n].durationSeconds = sch["durationSeconds"] | 10;
+      out[n].berat = sch["portionGrams"] | 50; // TODO: sesuaikan nama key JSON dari backend
       n++;
     }
   }
@@ -141,12 +148,12 @@ void terapkanJadwal(const JadwalPakan* baru, int n) {
 }
 
 // Dipanggil dari loop(): cari jadwal yang cocok dengan waktu sekarang
-bool cariJadwalCocok(const String& waktu, uint32_t& durasiMs) {
+bool cariJadwalCocok(const String& waktu, uint16_t& beratGram) {
   bool cocok = false;
   if (xSemaphoreTake(jadwalMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
     for (int i = 0; i < jumlahJadwal; i++) {
       if (daftarJadwal[i].feedingTime == waktu) {
-        durasiMs = (uint32_t)daftarJadwal[i].durationSeconds * 1000; // Konversi detik ke ms
+        beratGram = daftarJadwal[i].berat;
         cocok = true;
         break;
       }
@@ -158,15 +165,14 @@ bool cariJadwalCocok(const String& waktu, uint32_t& durasiMs) {
 
 // ----------------------------
 // Fungsi Servo
-void setServo(uint16_t sudut) { // sudut 0-180
-  servo.write(sudut);
-  Serial.printf("Servo Gerak ke: %do\n", sudut);
-}
 
 void inisiasiServo() {
+  ESP32PWM::allocateTimer(0); // Timer 0 untuk servo
   servo.setPeriodHertz(50);
   servo.attach(pin_Servo, 500, 2400);
   servo.write(0);
+  delay(500);
+  servo.detach(); 
   Serial.println("Servo diinisiasi dan berada di posisi 0 derajat");
 }
 
@@ -179,21 +185,9 @@ void setRelay(bool state) { // state: HIGH/LOW
 }
 
 // ----------------------------
-// Fungsi buka tutup Pakan
-void bukaPakan(bool state) { // state: true/false
-  if (state) {
-    setRelay(LOW);
-    setServo(180);
-  } else {
-    setRelay(HIGH);
-    setServo(0);
-  }
-}
-
-// ----------------------------
 // Fungsi Sensor VL53L0X
 void inisiasiSensor() {
-  sensor.setTimeout(50);
+  sensor.setTimeout(75);
   sensor.stopContinuous();
   digitalWrite(pinXSHUTSensor, LOW);
   delay(10);
@@ -311,7 +305,7 @@ bool kirimFeedingLog(const Pesan& p) {
 
   JsonDocument doc;
   doc["triggerSource"] = p.src;
-  doc["durationSeconds"] = p.durasi;
+  doc["durationSeconds"] = 10;
 
   String jsonData;
   serializeJson(doc, jsonData);
@@ -415,13 +409,15 @@ void antrikanSensor(uint16_t jarakMm) {
   if (xQueueSend(qKirim, &p, 0) != pdTRUE) Serial.println("Antrian penuh, data sensor dibuang.");
 }
 
-void antrikanFeedingLog(const String& src, float durasiDetik) {
+void antrikanFeedingLog(const char* src, uint16_t beratGram) {
   Pesan p = {};
   p.jenis = 'F';
-  p.durasi = durasiDetik;
-  strncpy(p.src, src.c_str(), sizeof(p.src) - 1);
+  p.berat = beratGram;
+  strncpy(p.src, src, sizeof(p.src) - 1);
   if (xQueueSend(qKirim, &p, 0) != pdTRUE) Serial.println("Antrian penuh, feeding log gagal diantrikan!");
 }
+
+
 
 // ----------------------------
 // Inisiasi WiFi
@@ -465,8 +461,8 @@ void jalankanPortalAP() {
 
   server.begin();
   unsigned long waktuMulaiAP = millis();
-  // Tunggu maksimal 3 menit (180 detik)
-  while (millis() - waktuMulaiAP < 180000) {
+  // Tunggu maksimal 5 menit (300 detik)
+  while (millis() - waktuMulaiAP < 300000) {
     server.handleClient();
     delay(5);
   }
@@ -506,6 +502,81 @@ String getwaktuLokal() {
   return String(timeFormatted);
 }
 
+// Dipanggil dari loop() untuk mengirim perintah dengan aman
+bool kirimPerintahPakan(uint16_t gram, const char* sumber) {
+  if (pakanSedangBerjalan || gram < GRAM_PER_BUKA) return false;
+
+  PerintahPakan perintah = {};
+  perintah.gram = gram;
+  strncpy(perintah.sumber, sumber, sizeof(perintah.sumber) - 1);
+
+  // Set true SEBELUM xQueueSend agar loop() tidak mengirim dobel
+  pakanSedangBerjalan = true;
+  if (xQueueSend(qPerintahPakan, &perintah, 0) != pdTRUE) {
+    pakanSedangBerjalan = false;
+    return false;
+  }
+  return true;
+}
+
+void taskPakan(void*) {
+  PerintahPakan perintah;
+
+  for (;;) {
+    if (xQueueReceive(qPerintahPakan, &perintah, portMAX_DELAY) == pdTRUE) {
+      int jumlahBuka = perintah.gram / GRAM_PER_BUKA;
+      if (jumlahBuka <= 0) {
+        pakanSedangBerjalan = false;
+        continue;
+      }
+
+      // Hitung jeda dalam milidetik (aman dari pembagian nol & angka negatif)
+      uint32_t jedaMs = 0;
+      if (jumlahBuka > 1) {
+        int32_t sisaDetik = WAKTU_TOTAL_DETIK - WAKTU_AWAL_DETIK - WAKTU_AKHIR_DETIK - (jumlahBuka * WAKTU_BUKA_DETIK);
+        if (sisaDetik <= 0) {
+          jedaMs = 500; // batas aman agar servo tetap sempat menutup penuh
+        } else {
+          jedaMs = ((uint32_t)sisaDetik * 1000UL) / (jumlahBuka - 1);
+        }
+      }
+
+      Serial.printf("🚀 Mulai pakan [%s]: %u g (%d kali buka, jeda %lu ms)\n",
+                    perintah.sumber, perintah.gram, jumlahBuka, jedaMs);
+
+      servo.attach(pin_Servo, 500, 2400);
+      servo.write(0);
+
+      // 1. Nyalakan auger, tunggu awal 2 detik
+      setRelay(LOW);
+      vTaskDelay(pdMS_TO_TICKS(WAKTU_AWAL_DETIK * 1000UL));
+
+      // 2. Siklus buka-tutup servo
+      for (int i = 0; i < jumlahBuka; i++) {
+        servo.write(90);
+        vTaskDelay(pdMS_TO_TICKS(WAKTU_BUKA_DETIK * 1000UL));
+
+        servo.write(0);
+        // Hanya tunggu jeda jika BUKAN bukaan terakhir
+        if (i < jumlahBuka - 1) {
+          vTaskDelay(pdMS_TO_TICKS(jedaMs));
+        }
+      }
+
+      // 3. Tunggu akhir 10 detik setelah bukaan terakhir, lalu matikan auger
+      vTaskDelay(pdMS_TO_TICKS(WAKTU_AKHIR_DETIK * 1000UL));
+      setRelay(HIGH);
+      servo.detach();
+
+      // 4. Kirim feeding log ke taskHttp
+      antrikanFeedingLog(perintah.sumber, perintah.gram);
+      Serial.println("✅ Proses pakan selesai.");
+
+      pakanSedangBerjalan = false;
+    }
+  }
+}
+
 // ----------------------------
 void setup() {
   // Begin
@@ -515,6 +586,7 @@ void setup() {
   // Objek FreeRTOS harus dibuat sebelum dipakai
   jadwalMutex = xSemaphoreCreateMutex();
   qKirim = xQueueCreate(QUEUE_PANJANG, sizeof(Pesan));
+  qPerintahPakan = xQueueCreate(1, sizeof(PerintahPakan));
 
   // Inisiasi Pin (sebelum WiFi, karena inisiasiWifi() membaca tombol)
   pinMode(pinXSHUTSensor, OUTPUT);
@@ -553,6 +625,7 @@ void setup() {
   // Jalankan task HTTP di core 0 (loop() berjalan di core 1).
   // Stack besar (16 KB) karena TLS/HTTPS butuh banyak stack.
   xTaskCreatePinnedToCore(taskHttp, "http", 16384, NULL, 1, NULL, 0);
+  xTaskCreatePinnedToCore(taskPakan, "pakan", 4096, NULL, 1, NULL, 1);
 
   Serial.println("Inisiasi Selesai");
 }
@@ -575,45 +648,29 @@ void loop() {
   if (millis() - lastloop >= delayLoop) {
     lastloop = millis();
 
-    // Penutupan Pakan -- dicek PALING DULU supaya tidak pernah terlambat
-    if (sistemTerpicu && (millis() - lastbukaPakan >= durasiBuka)) {
-      sistemTerpicu = false;
-      bukaPakan(false);
-      antrikanFeedingLog(triggerSourcePakan, durasiBuka / 1000.0);
-    }
-
-    waktuLokal = getwaktuLokal();
+waktuLokal = getwaktuLokal();
 
     // Pemicu: Jadwal
-    if (waktuLokal != "" && !sistemTerpicu) {
-      uint32_t durasiJadwal = 0;
+    if (waktuLokal != "" && !pakanSedangBerjalan) {
+      uint16_t beratJadwal = 0;
 
-      if (cariJadwalCocok(waktuLokal, durasiJadwal)) {
+      if (cariJadwalCocok(waktuLokal, beratJadwal)) {
         if (waktuTerakhirTerpicu != waktuLokal) {
-          waktuTerakhirTerpicu = waktuLokal;
-          triggerSourcePakan = "SCHEDULED";
-          durasiBuka = durasiJadwal;
-
-          bukaPakan(true);
-          lastbukaPakan = millis();
-          sistemTerpicu = true;
-          Serial.printf("⏰ Pakan Otomatis Terpicu pada Jadwal [%s]!\n", waktuLokal.c_str());
+          if (kirimPerintahPakan(beratJadwal, "SCHEDULED")) {
+            waktuTerakhirTerpicu = waktuLokal;
+            Serial.printf("⏰ Pakan Otomatis Terpicu pada Jadwal [%s] (%u g)!\n", waktuLokal.c_str(), beratJadwal);
+          }
         }
       } else {
-        // Di menit ini tidak ada jadwal yang cocok, reset pembatas menit
         waktuTerakhirTerpicu = "";
       }
     }
 
     // Pemicu: Button
-    if (digitalRead(pin_Button) && !sistemTerpicu) {
-      triggerSourcePakan = "MANUAL";
-      durasiBuka = durasiBukaManual;
-      bukaPakan(true);
-
-      lastbukaPakan = millis();
-      sistemTerpicu = true;
-      Serial.println("Tombol fisik ditekan");
+    if (digitalRead(pin_Button) == HIGH && !pakanSedangBerjalan) {
+      if (kirimPerintahPakan(Berat_Pakan_Button, "MANUAL")) {
+        Serial.println("Tombol fisik ditekan");
+      }
     }
   }
 
