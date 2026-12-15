@@ -1,6 +1,7 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useMemo } from 'react';
 
 const API_BASE_URL = 'https://kiraprojectiot.onrender.com';
+const ADMIN_EMAIL = 'kiraiot6@gmail.com';
 
 // Konstanta mekanik: tiap 1x buka = 50g pakan, kapasitas kontainer 3500g
 const MAX_CAPACITY_GRAMS = 3500;
@@ -8,7 +9,6 @@ const GRAMS_PER_OPEN = 50;
 const MIN_PORTION_GRAMS = 50;
 const MAX_PORTION_GRAMS = 3500;
 
-// Daftar opsi porsi kelipatan 50g untuk dropdown (50, 100, 150, ..., 3500)
 const PORTION_OPTIONS = Array.from(
   { length: Math.floor((MAX_PORTION_GRAMS - MIN_PORTION_GRAMS) / GRAMS_PER_OPEN) + 1 },
   (_, i) => MIN_PORTION_GRAMS + i * GRAMS_PER_OPEN
@@ -20,7 +20,6 @@ const SESSION_TEMPLATES = [
   { id: 3, dbId: null, name: "Sesi 3", time: "16:30", portion: 50, icon: "🌅", color: "bg-[#F3A831]" },
 ];
 
-// Helper format tanggal DD-MM-YYYY
 const formatDateDDMMYYYY = (dateObj = new Date()) => {
   const day = String(dateObj.getDate()).padStart(2, '0');
   const month = String(dateObj.getMonth() + 1).padStart(2, '0');
@@ -28,14 +27,60 @@ const formatDateDDMMYYYY = (dateObj = new Date()) => {
   return `${day}-${month}-${year}`;
 };
 
-// Helper format jam HH:MM WIB
 const formatTimeHHMM = (dateObj) => {
   const hh = String(dateObj.getHours()).padStart(2, '0');
   const mm = String(dateObj.getMinutes()).padStart(2, '0');
   return `${hh}:${mm}`;
 };
 
+const decodeJwtPayload = (token) => {
+  try {
+    if (!token || typeof token !== 'string') return null;
+    const parts = token.split('.');
+    if (parts.length !== 3) return null;
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const jsonPayload = decodeURIComponent(
+      atob(base64)
+        .split('')
+        .map((c) => `%${`00${c.charCodeAt(0).toString(16)}`.slice(-2)}`)
+        .join('')
+    );
+    return JSON.parse(jsonPayload);
+  } catch {
+    return null;
+  }
+};
+
+const escapeCsvCell = (value) => {
+  const str = String(value ?? '');
+  if (str.includes(',') || str.includes('"') || str.includes('\n')) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+};
+
 export default function Dashboard({ user, username = "MbahnyaDarus67", onLogout }) {
+  const token = useMemo(
+    () =>
+      user?.token ||
+      localStorage.getItem('token') ||
+      localStorage.getItem('kira_token') ||
+      '',
+    [user]
+  );
+
+  const decodedToken = useMemo(() => decodeJwtPayload(token), [token]);
+
+  const effectiveRole = useMemo(() => {
+    const email = (user?.email || decodedToken?.email || '').toLowerCase();
+    const role = (user?.role || decodedToken?.role || '').toLowerCase();
+    if (email === ADMIN_EMAIL || role === 'admin') return 'admin';
+    return 'user';
+  }, [user, decodedToken]);
+
+  const isAdmin = effectiveRole === 'admin';
+  const activeUsername = user?.username || decodedToken?.username || username;
+
   // 1. State Utama Jadwal Pakan
   const [schedules, setSchedules] = useState(SESSION_TEMPLATES);
   const [isSavingSchedule, setIsSavingSchedule] = useState(false);
@@ -46,13 +91,19 @@ export default function Dashboard({ user, username = "MbahnyaDarus67", onLogout 
     grams: 0,
   });
 
-  // 3. State Tanggal Aktif & Seluruh Riwayat Pemberian Pakan (hingga 30 hari)
+  // 3. State Tanggal Aktif & Seluruh Riwayat Pemberian Pakan
   const [currentDate, setCurrentDate] = useState(() => formatDateDDMMYYYY());
   const [allFeedingLogs, setAllFeedingLogs] = useState([]);
 
-  // State Modal Unduh CSV
+  // 4. State Audit Log (Khusus Admin)
+  const [isAuditModalOpen, setIsAuditModalOpen] = useState(false);
+  const [auditLogs, setAuditLogs] = useState([]);
+  const [isLoadingAudit, setIsLoadingAudit] = useState(false);
+  const [auditError, setAuditError] = useState('');
+
+  // State Modal Unduh CSV Riwayat Pakan
   const [isCsvModalOpen, setIsCsvModalOpen] = useState(false);
-  const [csvRange, setCsvRange] = useState('1d'); // '1d' | '7d' | '30d'
+  const [csvRange, setCsvRange] = useState('1d');
 
   // Ambil daftar jadwal dari Backend
   const fetchSchedules = useCallback(async () => {
@@ -87,7 +138,6 @@ export default function Dashboard({ user, username = "MbahnyaDarus67", onLogout 
   // Ambil data sensor laser (TELEMETRY) & riwayat pakan (FEEDING_EVENT)
   const fetchLogsAndTelemetry = useCallback(async () => {
     try {
-      // A. Ambil 1 data sensor laser terbaru
       const telemetryRes = await fetch(`${API_BASE_URL}/api/logs?type=TELEMETRY&limit=1`);
       const telemetryResult = await telemetryRes.json();
 
@@ -98,7 +148,6 @@ export default function Dashboard({ user, username = "MbahnyaDarus67", onLogout 
         setFoodCapacity({ percentage: pct, grams });
       }
 
-      // B. Ambil riwayat pemberian pakan hingga 200 log terakhir (mencakup 1 bulan)
       const eventRes = await fetch(`${API_BASE_URL}/api/logs?type=FEEDING_EVENT&limit=200`);
       const eventResult = await eventRes.json();
 
@@ -126,7 +175,37 @@ export default function Dashboard({ user, username = "MbahnyaDarus67", onLogout 
     }
   }, []);
 
-  // Jalankan saat halaman dibuka & polling setiap 5 detik
+  // Ambil Audit Log khusus Admin
+  const fetchAuditLogs = useCallback(async () => {
+    if (!isAdmin) return;
+    if (!token) {
+      setAuditError('Sesi login tidak ditemukan.');
+      return;
+    }
+
+    setIsLoadingAudit(true);
+    setAuditError('');
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/schedules/audit-logs`, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      });
+      const result = await res.json().catch(() => ({}));
+
+      if (!res.ok || !result.success) {
+        throw new Error(result.message || 'Gagal memuat audit log');
+      }
+
+      setAuditLogs(Array.isArray(result.data) ? result.data : []);
+    } catch (error) {
+      console.error('Gagal memuat audit log:', error);
+      setAuditError(error.message || 'Gagal memuat audit log');
+    } finally {
+      setIsLoadingAudit(false);
+    }
+  }, [isAdmin, token]);
+
   useEffect(() => {
     fetchSchedules();
     fetchLogsAndTelemetry();
@@ -138,7 +217,6 @@ export default function Dashboard({ user, username = "MbahnyaDarus67", onLogout 
     return () => clearInterval(interval);
   }, [fetchSchedules, fetchLogsAndTelemetry]);
 
-  // Cek pergantian hari setiap detik untuk memperbarui tanggal aktif
   useEffect(() => {
     const dayWatcher = setInterval(() => {
       const todayStr = formatDateDDMMYYYY(new Date());
@@ -150,11 +228,15 @@ export default function Dashboard({ user, username = "MbahnyaDarus67", onLogout 
     return () => clearInterval(dayWatcher);
   }, [currentDate]);
 
-  // Filter khusus riwayat HARI INI untuk ditampilkan di kartu dashboard
+  const handleOpenAuditModal = async () => {
+    if (!isAdmin) return;
+    setIsAuditModalOpen(true);
+    await fetchAuditLogs();
+  };
+
   const todayFeedingLogs = allFeedingLogs.filter((log) => log.dateStr === currentDate);
   const totalFeedToday = todayFeedingLogs.reduce((total, log) => total + log.portion, 0);
 
-  // Filter riwayat berdasarkan pilihan rentang waktu CSV ('1d' | '7d' | '30d')
   const getFilteredLogsForCsv = (range) => {
     const now = new Date();
     if (range === '1d') {
@@ -177,7 +259,6 @@ export default function Dashboard({ user, username = "MbahnyaDarus67", onLogout 
   const [isEqualPortions, setIsEqualPortions] = useState(false);
   const [timeLeft, setTimeLeft] = useState({ hours: '00', minutes: '00', seconds: '00' });
 
-  // Logika Menghitung Countdown ke Jadwal Terdekat
   useEffect(() => {
     const calculateCountdown = () => {
       const now = new Date();
@@ -218,7 +299,6 @@ export default function Dashboard({ user, username = "MbahnyaDarus67", onLogout 
     return () => clearInterval(timer);
   }, [schedules]);
 
-  // Handler Eksekusi Download CSV sesuai rentang waktu terpilih
   const handleExecuteDownloadCSV = () => {
     if (selectedCsvLogs.length === 0) {
       alert("Tidak ada riwayat pemberian pakan pada rentang waktu yang dipilih.");
@@ -244,8 +324,8 @@ export default function Dashboard({ user, username = "MbahnyaDarus67", onLogout 
     rows.push(["TOTAL", "", "", "", "", selectedCsvTotalGrams]);
 
     const csvContent = [
-      headers.join(","),
-      ...rows.map((row) => row.join(",")),
+      headers.map(escapeCsvCell).join(","),
+      ...rows.map((row) => row.map(escapeCsvCell).join(",")),
     ].join("\n");
 
     const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
@@ -260,7 +340,43 @@ export default function Dashboard({ user, username = "MbahnyaDarus67", onLogout 
     setIsCsvModalOpen(false);
   };
 
-  // Handler Modal Popup Schedule
+  // Download CSV Khusus Audit Log (Admin)
+  const handleDownloadAuditCSV = () => {
+    if (!isAdmin) return;
+    if (auditLogs.length === 0) {
+      alert("Belum ada data audit log untuk diunduh.");
+      return;
+    }
+
+    const headers = ["Tanggal", "Waktu (WIB)", "Username", "Aksi", "Detail"];
+    const rows = auditLogs.map((item) => {
+      const dt = new Date(item.createdAt);
+      const actorUsername = item.user?.username || item.username || "unknown";
+      return [
+        formatDateDDMMYYYY(dt),
+        formatTimeHHMM(dt),
+        actorUsername,
+        item.action || "",
+        item.detail || "",
+      ];
+    });
+
+    const csvContent = [
+      headers.map(escapeCsvCell).join(","),
+      ...rows.map((row) => row.map(escapeCsvCell).join(",")),
+    ].join("\n");
+
+    const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.setAttribute("download", `audit-log-jadwal-${currentDate}.csv`);
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
+
   const handleOpenModal = () => {
     setTempSchedules(JSON.parse(JSON.stringify(schedules)));
     setIsModalOpen(true);
@@ -305,13 +421,7 @@ export default function Dashboard({ user, username = "MbahnyaDarus67", onLogout 
     }
   };
 
-  // Simpan Jadwal ke PostgreSQL via Backend (tiap 50g = 1x buka)
   const handleSave = async () => {
-    const token =
-      user?.token ||
-      localStorage.getItem('token') ||
-      localStorage.getItem('kira_token');
-
     if (!token) {
       alert('Sesi login tidak ditemukan. Silakan keluar dan masuk kembali.');
       return;
@@ -373,6 +483,9 @@ export default function Dashboard({ user, username = "MbahnyaDarus67", onLogout 
       }
 
       await fetchSchedules();
+      if (isAdmin && isAuditModalOpen) {
+        await fetchAuditLogs();
+      }
       setIsModalOpen(false);
     } catch (error) {
       console.error('Gagal menyimpan jadwal:', error);
@@ -406,8 +519,13 @@ export default function Dashboard({ user, username = "MbahnyaDarus67", onLogout 
         <div className="flex items-center gap-2">
           <span className="text-xl">🐔</span>
           <h1 className="text-lg md:text-xl font-bold tracking-wide">
-            Selamat Datang, {username}!
+            Selamat Datang, {activeUsername}!
           </h1>
+          {isAdmin && (
+            <span className="bg-[#F3A831] text-[#3B1E13] text-[11px] font-black px-2 py-0.5 rounded-full uppercase">
+              Admin
+            </span>
+          )}
         </div>
 
         <div className="flex items-center gap-4 text-sm font-semibold">
@@ -475,17 +593,28 @@ export default function Dashboard({ user, username = "MbahnyaDarus67", onLogout 
           {/* Kartu 2: RIWAYAT */}
           <div className="bg-[#FFF8E7] rounded-3xl p-5 h-64 flex flex-col justify-between shadow-md border border-[#B75109]/15">
             <div>
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-1.5">
                 <h3 className="text-xl font-extrabold text-[#9E470E] leading-tight">
                   RIWAYAT
                 </h3>
-                <button
-                  onClick={() => setIsCsvModalOpen(true)}
-                  title="Pilih Rentang & Unduh Riwayat (CSV)"
-                  className="bg-[#9E470E] hover:bg-[#7d370a] text-white text-[11px] font-extrabold px-2.5 py-1 rounded-full transition cursor-pointer flex items-center gap-1 shadow-2xs"
-                >
-                  <span>📥</span> CSV
-                </button>
+                <div className="flex items-center gap-1.5">
+                  {isAdmin && (
+                    <button
+                      onClick={handleOpenAuditModal}
+                      title="Lihat Audit Log Perubahan Jadwal (Khusus Admin)"
+                      className="bg-[#3B1E13] hover:bg-[#25120b] text-[#FFF8E7] text-[11px] font-extrabold px-2.5 py-1 rounded-full transition cursor-pointer flex items-center gap-1 shadow-2xs"
+                    >
+                      <span>🛡️</span> Audit
+                    </button>
+                  )}
+                  <button
+                    onClick={() => setIsCsvModalOpen(true)}
+                    title="Pilih Rentang & Unduh Riwayat (CSV)"
+                    className="bg-[#9E470E] hover:bg-[#7d370a] text-white text-[11px] font-extrabold px-2.5 py-1 rounded-full transition cursor-pointer flex items-center gap-1 shadow-2xs"
+                  >
+                    <span>📥</span> CSV
+                  </button>
+                </div>
               </div>
               <p className="text-xs font-extrabold text-[#8C3B0B]/80 mt-0.5 mb-2">
                 {currentDate}
@@ -555,6 +684,97 @@ export default function Dashboard({ user, username = "MbahnyaDarus67", onLogout 
         </div>
       </footer>
 
+      {/* ================= POPUP MODAL AUDIT LOG (KHUSUS ADMIN) ================= */}
+      {isAdmin && isAuditModalOpen && (
+        <div className="fixed inset-0 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4 z-50">
+          <div className="bg-[#FFF8E7] rounded-3xl p-6 md:p-7 w-full max-w-2xl shadow-2xl relative border-4 border-[#F3A831]/30 max-h-[90vh] flex flex-col">
+            <button
+              onClick={() => setIsAuditModalOpen(false)}
+              className="absolute top-4 right-4 bg-[#E28527] hover:bg-[#c9711c] text-white w-9 h-9 rounded-full font-black text-lg flex items-center justify-center shadow-md transition cursor-pointer z-10"
+            >
+              ✕
+            </button>
+
+            <h2 className="text-2xl font-black text-[#3B1E13] mb-1 text-center">
+              Audit Log Jadwal
+            </h2>
+            <p className="text-xs font-bold text-[#8C3B0B] text-center mb-4">
+              Riwayat perubahan jadwal oleh pengguna (Khusus Admin)
+            </p>
+
+            <div className="flex justify-between items-center gap-2 mb-3">
+              <span className="text-xs font-extrabold text-[#692515]">
+                Total Log: {auditLogs.length} data
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={fetchAuditLogs}
+                  className="bg-[#FEF2DC] hover:bg-[#f5e3c3] text-[#692515] border border-[#692515]/30 text-xs font-extrabold px-3 py-1.5 rounded-xl transition cursor-pointer"
+                >
+                  🔄 Muat Ulang
+                </button>
+                <button
+                  onClick={handleDownloadAuditCSV}
+                  className="bg-[#1E822F] hover:bg-[#166323] text-white text-xs font-extrabold px-3 py-1.5 rounded-xl transition cursor-pointer flex items-center gap-1 shadow-xs"
+                >
+                  <span>📥</span> Unduh CSV
+                </button>
+              </div>
+            </div>
+
+            <div className="history-scroll flex-1 overflow-y-auto flex flex-col gap-2 pr-1">
+              {isLoadingAudit ? (
+                <div className="py-10 text-center text-sm font-bold text-[#8C3B0B]">
+                  Memuat audit log...
+                </div>
+              ) : auditError ? (
+                <div className="py-8 px-4 text-center text-sm font-bold text-[#D94E34] bg-[#FEF2DC] rounded-2xl border border-[#D94E34]/30">
+                  {auditError}
+                </div>
+              ) : auditLogs.length === 0 ? (
+                <div className="py-10 text-center text-sm font-bold text-[#8C3B0B]/70 bg-[#FEF2DC] rounded-2xl">
+                  Belum ada catatan audit log jadwal.
+                </div>
+              ) : (
+                auditLogs.map((item) => {
+                  const dt = new Date(item.createdAt);
+                  const actorUsername = item.user?.username || item.username || "unknown";
+                  return (
+                    <div
+                      key={item.id}
+                      className="bg-[#FEF2DC] border-2 border-[#9E470E]/30 rounded-2xl px-4 py-2.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5"
+                    >
+                      <div>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-xs font-black px-2 py-0.5 rounded-full bg-[#3B1E13] text-[#FFF8E7]">
+                            @{actorUsername}
+                          </span>
+                          <span
+                            className={`text-[11px] font-black px-2 py-0.5 rounded-full ${
+                              item.action === 'DELETE'
+                                ? 'bg-[#D94E34]/15 text-[#D94E34]'
+                                : 'bg-[#1E822F]/15 text-[#1E822F]'
+                            }`}
+                          >
+                            {item.action}
+                          </span>
+                          <span className="text-xs font-bold text-[#8C3B0B]">
+                            {formatDateDDMMYYYY(dt)} · {formatTimeHHMM(dt)} WIB
+                          </span>
+                        </div>
+                        <p className="text-xs md:text-sm font-extrabold text-[#3B1E13] mt-1">
+                          {item.detail}
+                        </p>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* ================= POPUP MODAL UNDUH CSV ================= */}
       {isCsvModalOpen && (
         <div className="fixed inset-0 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4 z-50">
@@ -603,7 +823,6 @@ export default function Dashboard({ user, username = "MbahnyaDarus67", onLogout 
               ))}
             </div>
 
-            {/* Ringkasan Data Terpilih */}
             <div className="bg-[#FEF2DC] border border-[#F3A831]/50 rounded-2xl px-4 py-2.5 mb-5 flex justify-between items-center text-xs font-extrabold text-[#692515]">
               <span>Jumlah Record: {selectedCsvLogs.length} data</span>
               <span>Total Pakan: {selectedCsvTotalGrams}g</span>
@@ -672,7 +891,6 @@ export default function Dashboard({ user, username = "MbahnyaDarus67", onLogout 
                       </div>
                     </div>
 
-                    {/* Dropdown Scroll Berat Pakan (Kelipatan 50g sampai 3500g) */}
                     <div className="bg-[#FEF2DC] rounded-2xl px-3 py-2.5 w-32 md:w-36 flex flex-col items-center justify-center shadow-md border border-[#F3A831]/40">
                       <div className="flex items-center justify-center gap-1 bg-[#F3E5C8]/70 px-2.5 py-0.5 rounded-xl border border-[#F3A831]/40">
                         <select
