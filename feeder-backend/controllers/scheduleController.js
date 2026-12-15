@@ -2,7 +2,7 @@ const prisma = require('../config/prisma');
 
 const GRAMS_PER_OPEN = 50;
 const MIN_PORTION_GRAMS = 50;
-const MAX_PORTION_GRAMS = 625;
+const MAX_PORTION_GRAMS = 3500;
 const PORTION_STEP_GRAMS = 50;
 
 exports.createSchedule = async (req, res) => {
