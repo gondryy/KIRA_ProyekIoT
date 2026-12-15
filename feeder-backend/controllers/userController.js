@@ -2,37 +2,84 @@ const prisma = require('../config/prisma');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 
-const MAX_USERS = 3;
+const MAX_REGULAR_USERS = 3;
+const ADMIN_EMAIL = 'kiraiot6@gmail.com';
+const JWT_SECRET = process.env.JWT_SECRET || 'kira_secret_key_123';
+
+const resolveRole = (email, currentRole) => {
+  const normalizedEmail = (email || '').trim().toLowerCase();
+  if (normalizedEmail === ADMIN_EMAIL || currentRole === 'admin') {
+    return 'admin';
+  }
+  return 'user';
+};
 
 exports.register = async (req, res) => {
   try {
-    const { username, password, name, phoneNumber } = req.body;
+    const { username, email, password, name, phoneNumber } = req.body;
+    const normalizedEmail = email ? String(email).trim().toLowerCase() : null;
+    const assignedRole = resolveRole(normalizedEmail, 'user');
 
-    const totalUsers = await prisma.user.count();
-    if (totalUsers >= MAX_USERS) {
-      return res.status(403).json({
+    if (!username || !password || !name || !phoneNumber) {
+      return res.status(400).json({
         success: false,
-        message: 'Batas maksimal 3 user terdaftar sudah tercapai'
+        message: 'Username, password, name, dan phoneNumber wajib diisi'
       });
     }
-    // ... sisa logika register tetap sama ...
 
-    const existingUser = await prisma.user.findUnique({
-      where: { username }
+    // Batas 3 akun berlaku untuk user biasa; admin (kiraiot6@gmail.com) dikecualikan
+    if (assignedRole !== 'admin') {
+      const regularUserCount = await prisma.user.count({
+        where: { role: 'user' }
+      });
+      if (regularUserCount >= MAX_REGULAR_USERS) {
+        return res.status(403).json({
+          success: false,
+          message: 'Batas maksimal 3 user terdaftar sudah tercapai'
+        });
+      }
+    }
+
+    const existingUser = await prisma.user.findFirst({
+      where: {
+        OR: [
+          { username },
+          ...(normalizedEmail ? [{ email: normalizedEmail }] : [])
+        ]
+      }
     });
 
     if (existingUser) {
-      return res.status(400).json({ success: false, message: 'Username sudah terdaftar' });
+      return res.status(400).json({
+        success: false,
+        message: 'Username atau email sudah terdaftar'
+      });
     }
 
     const salt = await bcrypt.genSalt(10);
     const passwordHash = await bcrypt.hash(password, salt);
 
     const newUser = await prisma.user.create({
-      data: { username, passwordHash, name, phoneNumber }
+      data: {
+        username,
+        email: normalizedEmail,
+        role: assignedRole,
+        passwordHash,
+        name,
+        phoneNumber
+      }
     });
 
-    res.status(201).json({ success: true, message: 'Registrasi user berhasil', data: { id: newUser.id } });
+    res.status(201).json({
+      success: true,
+      message: 'Registrasi berhasil',
+      data: {
+        id: newUser.id,
+        username: newUser.username,
+        email: newUser.email,
+        role: newUser.role
+      }
+    });
   } catch (error) {
     res.status(500).json({ success: false, error: error.message });
   }
@@ -40,38 +87,69 @@ exports.register = async (req, res) => {
 
 exports.login = async (req, res) => {
   try {
-    const { username, password } = req.body;
+    const { identifier, email, username, password } = req.body;
+    const loginKey = String(identifier || email || username || '').trim();
 
-    const user = await prisma.user.findUnique({
-      where: { username }
+    if (!loginKey || !password) {
+      return res.status(400).json({
+        success: false,
+        message: 'Username/email dan password wajib diisi'
+      });
+    }
+
+    const user = await prisma.user.findFirst({
+      where: {
+        OR: [
+          { username: loginKey },
+          { email: loginKey.toLowerCase() }
+        ]
+      }
     });
 
     if (!user) {
-      return res.status(400).json({ success: false, message: 'Username atau password salah' });
+      return res.status(400).json({
+        success: false,
+        message: 'Username/email atau password salah'
+      });
     }
 
     const validPassword = await bcrypt.compare(password, user.passwordHash);
     if (!validPassword) {
-      return res.status(400).json({ success: false, message: 'Username atau password salah' });
+      return res.status(400).json({
+        success: false,
+        message: 'Username/email atau password salah'
+      });
     }
 
+    const effectiveRole = resolveRole(user.email, user.role);
+
     const token = jwt.sign(
-      { userId: user.id, username: user.username },
-      process.env.JWT_SECRET || 'kira_secret_key_123',
+      {
+        userId: user.id,
+        username: user.username,
+        email: user.email,
+        role: effectiveRole
+      },
+      JWT_SECRET,
       { expiresIn: '7d' }
     );
 
     res.status(200).json({
       success: true,
       token,
-      user: { id: user.id, username: user.username, name: user.name }
+      user: {
+        id: user.id,
+        username: user.username,
+        email: user.email,
+        name: user.name,
+        role: effectiveRole
+      }
     });
   } catch (error) {
     res.status(500).json({ success: false, error: error.message });
   }
 };
 
-// --- TAMBAHKAN FUNGSI INI ---
 exports.changePassword = async (req, res) => {
   try {
     const { oldPassword, newPassword } = req.body;

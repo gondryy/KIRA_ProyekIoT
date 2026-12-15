@@ -146,3 +146,31 @@ exports.getScheduleAuditLogs = async (req, res) => {
     return res.status(500).json({ success: false, error: error.message });
   }
 };
+
+exports.getScheduleAuditLogs = async (req, res) => {
+  try {
+    const role = req.user?.role;
+    const email = req.user?.email?.toLowerCase();
+
+    if (role !== 'admin' && email !== 'kiraiot6@gmail.com') {
+      return res.status(403).json({
+        success: false,
+        message: 'Akses ditolak: khusus admin',
+      });
+    }
+
+    const logs = await prisma.scheduleAuditLog.findMany({
+      orderBy: { createdAt: 'asc' },
+      take: 100,
+      include: {
+        user: {
+          select: { id: true, username: true, name: true, email: true },
+        },
+      },
+    });
+
+    return res.status(200).json({ success: true, data: logs });
+  } catch (error) {
+    return res.status(500).json({ success: false, error: error.message });
+  }
+};
