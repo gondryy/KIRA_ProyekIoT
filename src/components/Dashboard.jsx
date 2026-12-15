@@ -2,14 +2,16 @@ import { useState, useEffect, useCallback } from 'react';
 
 const API_BASE_URL = 'https://kiraprojectiot.onrender.com';
 
-// Konstanta kalibrasi mekanik (ubah sesuai kapasitas wadah & kecepatan auger)
-const MAX_CAPACITY_GRAMS = 625; // 100% penuh = 625g (80% = 500g)
-const GRAMS_PER_SECOND = 5;    // 1 detik putaran motor = 5g pakan
+// Konstanta mekanik: tiap 1x buka = 50g pakan, kapasitas wadah 625g
+const MAX_CAPACITY_GRAMS = 625;
+const GRAMS_PER_OPEN = 50;
+const MIN_PORTION_GRAMS = 50;
+const MAX_PORTION_GRAMS = 600; // Kelipatan 50g terbesar di bawah kapasitas 625g
 
 const SESSION_TEMPLATES = [
   { id: 1, dbId: null, name: "Sesi 1", time: "05:00", portion: 50, icon: "☀️", color: "bg-[#8CB253]" },
-  { id: 2, dbId: null, name: "Sesi 2", time: "11:00", portion: 40, icon: "🌤️", color: "bg-[#E68128]" },
-  { id: 3, dbId: null, name: "Sesi 3", time: "16:30", portion: 45, icon: "🌅", color: "bg-[#F3A831]" },
+  { id: 2, dbId: null, name: "Sesi 2", time: "11:00", portion: 50, icon: "🌤️", color: "bg-[#E68128]" },
+  { id: 3, dbId: null, name: "Sesi 3", time: "16:30", portion: 50, icon: "🌅", color: "bg-[#F3A831]" },
 ];
 
 // Helper format tanggal DD-MM-YYYY
@@ -47,7 +49,6 @@ export default function Dashboard({ user, username = "MbahnyaDarus67", onLogout 
   const [csvRange, setCsvRange] = useState('1d'); // '1d' | '7d' | '30d'
 
   // Ambil daftar jadwal dari Backend
-  // Ambil daftar jadwal dari Backend
   const fetchSchedules = useCallback(async () => {
     try {
       const response = await fetch(`${API_BASE_URL}/api/schedules`);
@@ -57,11 +58,12 @@ export default function Dashboard({ user, username = "MbahnyaDarus67", onLogout 
         const mapped = SESSION_TEMPLATES.map((tpl, idx) => {
           const dbItem = result.data[idx];
           if (!dbItem) return tpl;
+          const opens = dbItem.openCount ?? dbItem.durationSeconds ?? 1;
           return {
             ...tpl,
             dbId: dbItem.id,
             time: dbItem.feedingTime,
-            portion: Math.round((dbItem.durationSeconds || 10) * GRAMS_PER_SECOND),
+            portion: Math.round(opens * GRAMS_PER_OPEN),
           };
         });
         setSchedules(mapped);
@@ -93,7 +95,7 @@ export default function Dashboard({ user, username = "MbahnyaDarus67", onLogout 
         const formattedEvents = eventResult.data.map((log) => {
           const rawDate = new Date(log.createdAt);
           const isManual = (log.triggerSource || '').toLowerCase().includes('manual');
-          const duration = log.durationSeconds || 0;
+          const opens = log.durationSeconds || 0;
           return {
             id: log.id,
             rawDate,
@@ -101,8 +103,8 @@ export default function Dashboard({ user, username = "MbahnyaDarus67", onLogout 
             label: isManual ? 'Manual' : (log.triggerSource || 'Otomatis'),
             time: formatTimeHHMM(rawDate),
             trigger: isManual ? 'Manual' : 'Otomatis',
-            durationSeconds: duration,
-            portion: Math.round(duration * GRAMS_PER_SECOND),
+            openCount: opens,
+            portion: Math.round(opens * GRAMS_PER_OPEN),
           };
         });
 
@@ -218,13 +220,13 @@ export default function Dashboard({ user, username = "MbahnyaDarus67", onLogout 
       '30d': `1-bulan-terakhir-${currentDate}`,
     };
 
-    const headers = ["Tanggal", "Waktu (WIB)", "Keterangan", "Tipe Pemicu", "Durasi Motor (detik)", "Jumlah Pakan (g)"];
+    const headers = ["Tanggal", "Waktu (WIB)", "Keterangan", "Tipe Pemicu", "Jumlah Buka (x50g)", "Jumlah Pakan (g)"];
     const rows = selectedCsvLogs.map((log) => [
       log.dateStr,
       log.time,
       log.label,
       log.trigger,
-      log.durationSeconds,
+      log.openCount,
       log.portion,
     ]);
 
@@ -290,40 +292,78 @@ export default function Dashboard({ user, username = "MbahnyaDarus67", onLogout 
     }
   };
 
-  // Simpan Jadwal ke PostgreSQL via Backend
+  // Simpan Jadwal ke PostgreSQL via Backend (tiap 50g = 1x buka)
   const handleSave = async () => {
-    if (!user?.id) {
-      alert('Sesi user tidak valid. Silakan keluar dan masuk kembali.');
+    const token =
+      user?.token ||
+      localStorage.getItem('token') ||
+      localStorage.getItem('kira_token');
+
+    if (!token) {
+      alert('Sesi login tidak ditemukan. Silakan keluar dan masuk kembali.');
+      return;
+    }
+
+    const invalidSession = tempSchedules.find(
+      (s) =>
+        !Number.isFinite(Number(s.portion)) ||
+        Number(s.portion) < MIN_PORTION_GRAMS ||
+        Number(s.portion) > MAX_PORTION_GRAMS ||
+        Number(s.portion) % GRAMS_PER_OPEN !== 0
+    );
+
+    if (invalidSession) {
+      alert(`Porsi setiap sesi harus kelipatan ${GRAMS_PER_OPEN}g (${MIN_PORTION_GRAMS}g - ${MAX_PORTION_GRAMS}g).`);
       return;
     }
 
     setIsSavingSchedule(true);
     try {
       const existingIds = schedules.filter((s) => s.dbId).map((s) => s.dbId);
-      await Promise.all(
+      const deleteResponses = await Promise.all(
         existingIds.map((id) =>
-          fetch(`${API_BASE_URL}/api/schedules/${id}`, { method: 'DELETE' })
+          fetch(`${API_BASE_URL}/api/schedules/${id}`, {
+            method: 'DELETE',
+            headers: {
+              Authorization: `Bearer ${token}`,
+            },
+          })
         )
       );
 
-      await Promise.all(
+      const failedDelete = deleteResponses.find((res) => !res.ok);
+      if (failedDelete) {
+        const errData = await failedDelete.json().catch(() => ({}));
+        throw new Error(errData.message || 'Gagal menghapus jadwal lama');
+      }
+
+      const createResponses = await Promise.all(
         tempSchedules.map((session) =>
           fetch(`${API_BASE_URL}/api/schedules`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
             body: JSON.stringify({
-              userId: user.id,
               feedingTime: session.time,
-              durationSeconds: Math.max(1, Math.round(session.portion / GRAMS_PER_SECOND)),
+              portionGrams: Number(session.portion),
             }),
           })
         )
       );
+
+      const failedCreate = createResponses.find((res) => !res.ok);
+      if (failedCreate) {
+        const errData = await failedCreate.json().catch(() => ({}));
+        throw new Error(errData.message || 'Gagal menyimpan jadwal baru');
+      }
+
       await fetchSchedules();
       setIsModalOpen(false);
     } catch (error) {
       console.error('Gagal menyimpan jadwal:', error);
-      alert('Gagal menyimpan jadwal ke server.');
+      alert(error.message || 'Gagal menyimpan jadwal ke server.');
     } finally {
       setIsSavingSchedule(false);
     }
@@ -344,9 +384,6 @@ export default function Dashboard({ user, username = "MbahnyaDarus67", onLogout 
           border-radius: 9999px;
         }
         .history-scroll::-webkit-scrollbar-thumb:hover {
-          background: #692515;
-        }
-          .history-scroll::-webkit-scrollbar-thumb:hover {
           background: #692515;
         }
         input[type=number]::-webkit-inner-spin-button,
@@ -588,13 +625,17 @@ export default function Dashboard({ user, username = "MbahnyaDarus67", onLogout 
               ✕
             </button>
 
-            <h2 className="text-2xl font-black text-[#3B1E13] mb-4 text-center">
+            <h2 className="text-2xl font-black text-[#3B1E13] mb-1 text-center">
               Pengaturan Jadwal
             </h2>
+            <p className="text-xs font-bold text-[#8C3B0B] text-center mb-4">
+              Tiap 1x buka = 50g · Kelipatan 50g (50g – 600g)
+            </p>
 
             <div className="flex flex-col gap-3 mb-5">
               {tempSchedules.map((session, index) => {
                 const [hh, mm] = session.time.split(':');
+                const opens = Math.floor((Number(session.portion) || 0) / GRAMS_PER_OPEN);
                 return (
                   <div key={session.id} className="flex gap-2 md:gap-3 items-center">
                     <div className={`${session.color} text-white rounded-2xl px-3 md:px-4 py-2.5 flex-1 flex items-center justify-between shadow-md`}>
@@ -626,16 +667,22 @@ export default function Dashboard({ user, username = "MbahnyaDarus67", onLogout 
                       </div>
                     </div>
 
-                    <div className="bg-[#FEF2DC] rounded-2xl px-3 py-2.5 w-28 md:w-32 flex items-center justify-center gap-1 shadow-md border border-[#F3A831]/40">
-                      <input
-                        type="number"
-                        min="0"
-                        max="9999"
-                        value={session.portion}
-                        onChange={(e) => handlePortionChange(index, e.target.value)}
-                        className="w-16 md:w-20 text-center text-xl md:text-2xl font-black text-[#692515] bg-transparent focus:outline-none"
-                      />
-                      <span className="text-lg md:text-xl font-bold text-[#692515]">g</span>
+                    <div className="bg-[#FEF2DC] rounded-2xl px-3 py-2.5 w-32 md:w-36 flex flex-col items-center justify-center shadow-md border border-[#F3A831]/40">
+                      <div className="flex items-center gap-1">
+                        <input
+                          type="number"
+                          step="50"
+                          min="50"
+                          max="600"
+                          value={session.portion}
+                          onChange={(e) => handlePortionChange(index, e.target.value)}
+                          className="w-16 text-center text-xl md:text-2xl font-black text-[#692515] bg-transparent focus:outline-none"
+                        />
+                        <span className="text-lg md:text-xl font-bold text-[#692515]">g</span>
+                      </div>
+                      <span className="text-[11px] font-extrabold text-[#8C3B0B]/80">
+                        {opens}x buka
+                      </span>
                     </div>
                   </div>
                 );
