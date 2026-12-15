@@ -21,7 +21,7 @@ model User {
 model Schedule {
   id              String   @id @default(uuid())
   userId          String
-  user            User     @relation(fields: [userId], references: [id])
+  user            User     @relation(fields: [userId], references: [id], onDelete: Cascade)
   feedingTime     String
   durationSeconds Int      @default(10)
   isActive        Boolean  @default(true)
@@ -37,15 +37,19 @@ model Log {
   triggerSource   String?
   durationSeconds Float?
   createdAt       DateTime @default(now())
+
+  @@index([createdAt])
 }
 
 model ScheduleAuditLog {
   id         String   @id @default(uuid())
   scheduleId String?
-  userId     String
-  action     String   // "CREATE" | "UPDATE" | "DELETE"
+  userId     String?
+  action     String // "CREATE" | "UPDATE" | "DELETE"
   detail     String?
   createdAt  DateTime @default(now())
 
-  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user User? @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([createdAt])
 }

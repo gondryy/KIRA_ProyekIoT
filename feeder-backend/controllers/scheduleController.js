@@ -2,20 +2,31 @@ const prisma = require('../config/prisma');
 
 exports.createSchedule = async (req, res) => {
   try {
-    const actorId = req.user?.userId || req.body.userId;
-    const { feedingTime, durationSeconds } = req.body;
+    const actorId = req.user?.userId;
+    const { feedingTime, durationSeconds, isActive } = req.body;
 
     if (!actorId) {
       return res.status(401).json({ success: false, message: 'Unauthorized user' });
     }
 
-    const parsedDuration = durationSeconds ? parseInt(durationSeconds, 10) : 10;
+    if (!feedingTime || typeof feedingTime !== 'string') {
+      return res.status(400).json({ success: false, message: 'feedingTime wajib diisi' });
+    }
+
+    const parsedDuration = durationSeconds !== undefined ? parseInt(durationSeconds, 10) : 10;
+    if (Number.isNaN(parsedDuration) || parsedDuration <= 0 || parsedDuration > 3600) {
+      return res.status(400).json({
+        success: false,
+        message: 'durationSeconds harus angka positif (1 - 3600 detik)'
+      });
+    }
 
     const newSchedule = await prisma.schedule.create({
       data: {
         userId: actorId,
-        feedingTime,
-        durationSeconds: parsedDuration
+        feedingTime: feedingTime.trim(),
+        durationSeconds: parsedDuration,
+        isActive: typeof isActive === 'boolean' ? isActive : true
       }
     });
 
@@ -24,13 +35,13 @@ exports.createSchedule = async (req, res) => {
         scheduleId: newSchedule.id,
         userId: actorId,
         action: 'CREATE',
-        detail: `Tambah jadwal ${feedingTime} (${parsedDuration}s)`
+        detail: `Tambah jadwal ${newSchedule.feedingTime} (${parsedDuration}s)`
       }
     });
 
-    res.status(201).json({ success: true, message: 'Schedule created', data: newSchedule });
+    return res.status(201).json({ success: true, message: 'Schedule created', data: newSchedule });
   } catch (error) {
-    res.status(500).json({ success: false, error: error.message });
+    return res.status(500).json({ success: false, error: error.message });
   }
 };
 
@@ -41,9 +52,9 @@ exports.getSchedules = async (req, res) => {
       orderBy: { feedingTime: 'asc' }
     });
 
-    res.status(200).json({ success: true, data: schedules });
+    return res.status(200).json({ success: true, data: schedules });
   } catch (error) {
-    res.status(500).json({ success: false, error: error.message });
+    return res.status(500).json({ success: false, error: error.message });
   }
 };
 
@@ -51,6 +62,10 @@ exports.deleteSchedule = async (req, res) => {
   try {
     const actorId = req.user?.userId;
     const { id } = req.params;
+
+    if (!actorId) {
+      return res.status(401).json({ success: false, message: 'Unauthorized user' });
+    }
 
     const existingSchedule = await prisma.schedule.findUnique({
       where: { id }
@@ -64,20 +79,18 @@ exports.deleteSchedule = async (req, res) => {
       where: { id }
     });
 
-    if (actorId) {
-      await prisma.scheduleAuditLog.create({
-        data: {
-          scheduleId: id,
-          userId: actorId,
-          action: 'DELETE',
-          detail: `Hapus jadwal ${existingSchedule.feedingTime}`
-        }
-      });
-    }
+    await prisma.scheduleAuditLog.create({
+      data: {
+        scheduleId: id,
+        userId: actorId,
+        action: 'DELETE',
+        detail: `Hapus jadwal ${existingSchedule.feedingTime} (${existingSchedule.durationSeconds}s)`
+      }
+    });
 
-    res.status(200).json({ success: true, message: 'Schedule deleted' });
+    return res.status(200).json({ success: true, message: 'Schedule deleted' });
   } catch (error) {
-    res.status(500).json({ success: false, error: error.message });
+    return res.status(500).json({ success: false, error: error.message });
   }
 };
 
@@ -93,8 +106,8 @@ exports.getScheduleAuditLogs = async (req, res) => {
       }
     });
 
-    res.status(200).json({ success: true, data: logs });
+    return res.status(200).json({ success: true, data: logs });
   } catch (error) {
-    res.status(500).json({ success: false, error: error.message });
+    return res.status(500).json({ success: false, error: error.message });
   }
 };
