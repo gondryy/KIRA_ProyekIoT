@@ -2,11 +2,17 @@ import { useState, useEffect, useCallback } from 'react';
 
 const API_BASE_URL = 'https://kiraprojectiot.onrender.com';
 
-// Konstanta mekanik: tiap 1x buka = 50g pakan, kapasitas wadah 625g
-const MAX_CAPACITY_GRAMS = 625;
+// Konstanta mekanik: tiap 1x buka = 50g pakan, kapasitas kontainer 3500g
+const MAX_CAPACITY_GRAMS = 3500;
 const GRAMS_PER_OPEN = 50;
 const MIN_PORTION_GRAMS = 50;
-const MAX_PORTION_GRAMS = 600; // Kelipatan 50g terbesar di bawah kapasitas 625g
+const MAX_PORTION_GRAMS = 3500;
+
+// Daftar opsi porsi kelipatan 50g untuk dropdown (50, 100, 150, ..., 3500)
+const PORTION_OPTIONS = Array.from(
+  { length: Math.floor((MAX_PORTION_GRAMS - MIN_PORTION_GRAMS) / GRAMS_PER_OPEN) + 1 },
+  (_, i) => MIN_PORTION_GRAMS + i * GRAMS_PER_OPEN
+);
 
 const SESSION_TEMPLATES = [
   { id: 1, dbId: null, name: "Sesi 1", time: "05:00", portion: 50, icon: "☀️", color: "bg-[#8CB253]" },
@@ -59,11 +65,16 @@ export default function Dashboard({ user, username = "MbahnyaDarus67", onLogout 
           const dbItem = result.data[idx];
           if (!dbItem) return tpl;
           const opens = dbItem.openCount ?? dbItem.durationSeconds ?? 1;
+          const rawPortion = Math.round(opens * GRAMS_PER_OPEN);
+          const clampedPortion = Math.min(
+            MAX_PORTION_GRAMS,
+            Math.max(MIN_PORTION_GRAMS, Math.round(rawPortion / GRAMS_PER_OPEN) * GRAMS_PER_OPEN)
+          );
           return {
             ...tpl,
             dbId: dbItem.id,
             time: dbItem.feedingTime,
-            portion: Math.round(opens * GRAMS_PER_OPEN),
+            portion: clampedPortion,
           };
         });
         setSchedules(mapped);
@@ -270,11 +281,13 @@ export default function Dashboard({ user, username = "MbahnyaDarus67", onLogout 
   };
 
   const handlePortionChange = (index, newPortion) => {
-    const val = Math.max(0, Number(newPortion));
+    const val = Number(newPortion);
     const updated = [...tempSchedules];
 
     if (isEqualPortions) {
-      updated.forEach(item => item.portion = val);
+      updated.forEach((item) => {
+        item.portion = val;
+      });
     } else {
       updated[index].portion = val;
     }
@@ -287,7 +300,7 @@ export default function Dashboard({ user, username = "MbahnyaDarus67", onLogout 
 
     if (checked && tempSchedules.length > 0) {
       const basePortion = tempSchedules[0].portion;
-      const updated = tempSchedules.map(item => ({ ...item, portion: basePortion }));
+      const updated = tempSchedules.map((item) => ({ ...item, portion: basePortion }));
       setTempSchedules(updated);
     }
   };
@@ -385,14 +398,6 @@ export default function Dashboard({ user, username = "MbahnyaDarus67", onLogout 
         }
         .history-scroll::-webkit-scrollbar-thumb:hover {
           background: #692515;
-        }
-        input[type=number]::-webkit-inner-spin-button,
-        input[type=number]::-webkit-outer-spin-button {
-          -webkit-appearance: none;
-          margin: 0;
-        }
-        input[type=number] {
-          -moz-appearance: textfield;
         }
       `}</style>
 
@@ -629,7 +634,7 @@ export default function Dashboard({ user, username = "MbahnyaDarus67", onLogout 
               Pengaturan Jadwal
             </h2>
             <p className="text-xs font-bold text-[#8C3B0B] text-center mb-4">
-              Tiap 1x buka = 50g · Kelipatan 50g (50g – 600g)
+              Tiap 1x buka = 50g · Kelipatan 50g (50g – 3500g)
             </p>
 
             <div className="flex flex-col gap-3 mb-5">
@@ -667,20 +672,23 @@ export default function Dashboard({ user, username = "MbahnyaDarus67", onLogout 
                       </div>
                     </div>
 
+                    {/* Dropdown Scroll Berat Pakan (Kelipatan 50g sampai 3500g) */}
                     <div className="bg-[#FEF2DC] rounded-2xl px-3 py-2.5 w-32 md:w-36 flex flex-col items-center justify-center shadow-md border border-[#F3A831]/40">
-                      <div className="flex items-center gap-1">
-                        <input
-                          type="number"
-                          step="50"
-                          min="50"
-                          max="600"
+                      <div className="flex items-center justify-center gap-1 bg-[#F3E5C8]/70 px-2.5 py-0.5 rounded-xl border border-[#F3A831]/40">
+                        <select
                           value={session.portion}
                           onChange={(e) => handlePortionChange(index, e.target.value)}
-                          className="w-16 text-center text-xl md:text-2xl font-black text-[#692515] bg-transparent focus:outline-none"
-                        />
+                          className="bg-transparent text-[#692515] font-black text-xl md:text-2xl focus:outline-none cursor-pointer appearance-none text-center"
+                        >
+                          {PORTION_OPTIONS.map((g) => (
+                            <option key={g} value={g} className="bg-[#FFF8E7] text-[#692515] font-bold">
+                              {g}
+                            </option>
+                          ))}
+                        </select>
                         <span className="text-lg md:text-xl font-bold text-[#692515]">g</span>
                       </div>
-                      <span className="text-[11px] font-extrabold text-[#8C3B0B]/80">
+                      <span className="text-[11px] font-extrabold text-[#8C3B0B]/80 mt-0.5">
                         {opens}x buka
                       </span>
                     </div>
