@@ -1,31 +1,53 @@
 const prisma = require('../config/prisma');
 
+const GRAMS_PER_OPEN = 50;
+const MIN_PORTION_GRAMS = 50;
+const MAX_PORTION_GRAMS = 625;
+const PORTION_STEP_GRAMS = 50;
+
 exports.createSchedule = async (req, res) => {
   try {
     const actorId = req.user?.userId;
-    const { feedingTime, durationSeconds, isActive } = req.body;
+    const { feedingTime, portionGrams, portion, openCount, durationSeconds, isActive } = req.body;
 
     if (!actorId) {
       return res.status(401).json({ success: false, message: 'Unauthorized user' });
     }
 
-    if (!feedingTime || typeof feedingTime !== 'string') {
+    if (!feedingTime || typeof feedingTime !== 'string' || !feedingTime.trim()) {
       return res.status(400).json({ success: false, message: 'feedingTime wajib diisi' });
     }
 
-    const parsedDuration = durationSeconds !== undefined ? parseInt(durationSeconds, 10) : 10;
-    if (Number.isNaN(parsedDuration) || parsedDuration <= 0 || parsedDuration > 3600) {
+    const rawGrams =
+      portionGrams ??
+      portion ??
+      (openCount !== undefined
+        ? Number(openCount) * GRAMS_PER_OPEN
+        : durationSeconds !== undefined
+        ? Number(durationSeconds) * GRAMS_PER_OPEN
+        : MIN_PORTION_GRAMS);
+
+    const parsedGrams = Number(rawGrams);
+
+    if (
+      !Number.isFinite(parsedGrams) ||
+      parsedGrams < MIN_PORTION_GRAMS ||
+      parsedGrams > MAX_PORTION_GRAMS ||
+      parsedGrams % PORTION_STEP_GRAMS !== 0
+    ) {
       return res.status(400).json({
         success: false,
-        message: 'durationSeconds harus angka positif (1 - 3600 detik)'
+        message: `Porsi harus kelipatan ${PORTION_STEP_GRAMS}g (${MIN_PORTION_GRAMS}g - ${MAX_PORTION_GRAMS}g)`
       });
     }
+
+    const computedOpenCount = parsedGrams / GRAMS_PER_OPEN;
 
     const newSchedule = await prisma.schedule.create({
       data: {
         userId: actorId,
         feedingTime: feedingTime.trim(),
-        durationSeconds: parsedDuration,
+        durationSeconds: computedOpenCount,
         isActive: typeof isActive === 'boolean' ? isActive : true
       }
     });
@@ -35,11 +57,15 @@ exports.createSchedule = async (req, res) => {
         scheduleId: newSchedule.id,
         userId: actorId,
         action: 'CREATE',
-        detail: `Tambah jadwal ${newSchedule.feedingTime} (${parsedDuration}s)`
+        detail: `Tambah jadwal ${newSchedule.feedingTime} (${parsedGrams}g / ${computedOpenCount}x buka)`
       }
     });
 
-    return res.status(201).json({ success: true, message: 'Schedule created', data: newSchedule });
+    return res.status(201).json({
+      success: true,
+      message: 'Schedule created',
+      data: { ...newSchedule, portionGrams: parsedGrams, openCount: computedOpenCount }
+    });
   } catch (error) {
     return res.status(500).json({ success: false, error: error.message });
   }
@@ -52,7 +78,13 @@ exports.getSchedules = async (req, res) => {
       orderBy: { feedingTime: 'asc' }
     });
 
-    return res.status(200).json({ success: true, data: schedules });
+    const formatted = schedules.map((item) => ({
+      ...item,
+      openCount: item.durationSeconds || 1,
+      portionGrams: (item.durationSeconds || 1) * GRAMS_PER_OPEN
+    }));
+
+    return res.status(200).json({ success: true, data: formatted });
   } catch (error) {
     return res.status(500).json({ success: false, error: error.message });
   }
@@ -75,6 +107,9 @@ exports.deleteSchedule = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Schedule not found' });
     }
 
+    const opens = existingSchedule.durationSeconds || 1;
+    const grams = opens * GRAMS_PER_OPEN;
+
     await prisma.schedule.delete({
       where: { id }
     });
@@ -84,7 +119,7 @@ exports.deleteSchedule = async (req, res) => {
         scheduleId: id,
         userId: actorId,
         action: 'DELETE',
-        detail: `Hapus jadwal ${existingSchedule.feedingTime} (${existingSchedule.durationSeconds}s)`
+        detail: `Hapus jadwal ${existingSchedule.feedingTime} (${grams}g / ${opens}x buka)`
       }
     });
 
