@@ -33,6 +33,10 @@ String serverUrl; // dibaca dari Preferences di setup(), setelah itu hanya dibac
 #define WAKTU_BUKA_DETIK 1
 #define WAKTU_AKHIR_DETIK 10
 #define GRAM_PER_BUKA 50
+#define SERVO_MIN_SUDUT 15
+#define SERVO_MAX_SUDUT 165
+#define SERVO_DELTA_BUKA 90
+#define SERVO_DEFAULT_TUTUP 15
 
 // Pengaturan HTTP
 // Timeout boleh lebih longgar karena HTTPS lewat internet (handshake TLS lambat)
@@ -89,6 +93,8 @@ int jumlahJadwal = 0;
 JadwalPakan daftarJadwal[MAX_JADWAL];
 
 volatile bool pakanSedangBerjalan = false;
+uint16_t servoTutup = SERVO_DEFAULT_TUTUP;
+bool servoCW = false; // true = Clockwise (+90), false = Counter-Clockwise (-90)
 
 uint32_t lastloop = 0;
 uint32_t lastbacaSensor = 0;
@@ -165,15 +171,26 @@ bool cariJadwalCocok(const String& waktu, uint16_t& beratGram) {
 
 // ----------------------------
 // Fungsi Servo
+uint16_t hitungSudutBuka() {
+  int sudut = servoCW ? ((int)servoTutup - SERVO_DELTA_BUKA)
+                      : ((int)servoTutup + SERVO_DELTA_BUKA);
+  return (uint16_t)constrain(sudut, SERVO_MIN_SUDUT, SERVO_MAX_SUDUT);
+}
+
+void gerakkanServoSementara(uint16_t sudut) {
+  sudut = constrain(sudut, SERVO_MIN_SUDUT, SERVO_MAX_SUDUT);
+  servo.attach(pin_Servo, 500, 2400);
+  servo.write(sudut);
+  // delay(500);
+  // servo.detach();
+}
 
 void inisiasiServo() {
   ESP32PWM::allocateTimer(0); // Timer 0 untuk servo
   servo.setPeriodHertz(50);
-  servo.attach(pin_Servo, 500, 2400);
-  servo.write(0);
-  delay(500);
-  servo.detach(); 
-  Serial.println("Servo diinisiasi dan berada di posisi 0 derajat");
+  gerakkanServoSementara(servoTutup);
+  Serial.printf("Servo diinisiasi di %u° (%s -> buka %u°)\n",
+                servoTutup, servoCW ? "CW" : "CCW", hitungSudutBuka());
 }
 
 // ----------------------------
@@ -187,7 +204,7 @@ void setRelay(bool state) { // state: HIGH/LOW
 // ----------------------------
 // Fungsi Sensor VL53L0X
 void inisiasiSensor() {
-  sensor.setTimeout(75);
+  sensor.setTimeout(100);
   sensor.stopContinuous();
   digitalWrite(pinXSHUTSensor, LOW);
   delay(10);
@@ -426,18 +443,102 @@ void jalankanPortalAP() {
   WiFi.mode(WIFI_AP);
   WiFi.softAP("KIRA-Feeder-Setup", "");
   Serial.printf("IP Address: %s\n", WiFi.softAPIP().toString().c_str());
-  // Halaman form HTML sangat ringkas
+
+  unsigned long waktuMulaiAP = millis();
+
   server.on("/", HTTP_GET, [&]() {
-    String html = "<html><body style='font-family:sans-serif;max-width:320px;margin:auto;padding:20px;'>"
-                  "<h3>Setup KIRA Feeder</h3>"
-                  "<form action='/save' method='POST'>"
-                  "SSID WiFi:<br><input name='s' value='" + preferences.getString("ssid", "") + "' required style='width:100%;margin-bottom:10px;'><br>"
-                  "Password WiFi:<br><input name='p' value='" + preferences.getString("pass", "") + "' type='password' style='width:100%;margin-bottom:10px;'><br>"
-                  "Server URL:<br><input name='u' value='" + serverUrl + "' required style='width:100%;margin-bottom:15px;'><br>"
-                  "X-Device-Key:<br><input name='k' type='password' placeholder='Kosongkan jika tidak ada perubahan' style='width:100%;margin-bottom:15px;'><br>"
-                  "<button type='submit' style='width:100%; padding:10px;'>Simpan & Restart</button>"
-                  "</form></body></html>";
+String html = R"rawliteral(
+<!DOCTYPE html><html><head>
+<meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>
+<style>
+body{font-family:sans-serif;max-width:400px;margin:auto;padding:16px;font-size:16px}
+input,button{font-size:16px;padding:10px;box-sizing:border-box}
+.f{width:100%;margin:4px 0 12px}
+.r{display:flex;gap:8px;margin:6px 0}
+.r>*{flex:1}
+fieldset{margin:12px 0;padding:12px}
+</style></head><body>
+<h3>Setup KIRA Feeder</h3>
+<form action='/save' method='POST'>
+SSID WiFi:<input class='f' name='s' value='__SSID__' required>
+Password WiFi:<input class='f' name='p' type='password' value='__PASS__'>
+Server URL:<input class='f' name='u' value='__URL__' required>
+X-Device-Key:<input class='f' name='k' type='password' placeholder='Kosongkan jika tidak berubah'>
+
+<label><input type='checkbox' id='c' name='cfgServo' value='1' onchange='tog()'> Konfigurasi Posisi Servo</label>
+
+<fieldset id='box' style='display:none'>
+<legend>Servo (15° - 165°)</legend>
+Posisi Tutup:
+<div class='r'>
+<input type='number' id='pos' name='sPos' min='15' max='165' value='__SPOS__' oninput='upd()'>
+<button type='button' id='app' onclick='go()'>Apply</button>
+</div>
+<small id='st'></small><br><br>
+
+Arah Buka:
+<input type='hidden' id='dir' name='sDir' value='__SDIR__'>
+<div class='r'>
+<button type='button' id='cw' onclick="sd('cw')">CW (-90°)</button>
+<button type='button' id='ccw' onclick="sd('ccw')">CCW (+90°)</button>
+</div>
+<small id='inf'></small>
+</fieldset>
+
+<button class='f' type='submit' id='sv'>Simpan & Restart</button>
+</form>
+<script>
+const $=i=>document.getElementById(i);
+let d='__SDIR__';
+function tog(){
+ let on=$('c').checked;
+ $('box').style.display=on?'block':'none';
+ $('pos').disabled=$('dir').disabled=!on;
+ upd();
+}
+function sd(v){d=v;upd();}
+function upd(){
+ let p=parseInt($('pos').value,10),ok=!isNaN(p)&&p>=15&&p<=165;
+ let c1=ok&&p-90>=15,c2=ok&&p+90<=165;
+ $('app').disabled=!ok;$('cw').disabled=!c1;$('ccw').disabled=!c2;
+ if(d=='cw'&&!c1)d='';
+ if(d=='ccw'&&!c2)d='';
+ $('dir').value=d;
+ $('cw').textContent=(d=='cw'?'[✓] ':'')+'CW (-90°)';
+ $('ccw').textContent=(d=='ccw'?'[✓] ':'')+'CCW (+90°)';
+ $('inf').textContent=!ok?'Posisi harus 15° - 165°':(!c1&&!c2?'76° - 104° melebihi batas ±90°':(d=='cw'?'Tutup '+p+'° → Buka '+(p-90)+'°':(d=='ccw'?'Tutup '+p+'° → Buka '+(p+90)+'°':'Pilih arah buka servo')));
+ $('sv').disabled=$('c').checked&&!(ok&&(d=='cw'||d=='ccw'));
+}
+function go(){
+ $('st').textContent='Menggerakkan...';
+ fetch('/servo?pos='+$('pos').value).then(r=>r.text()).then(t=>$('st').textContent=t).catch(()=>$('st').textContent='Gagal');
+}
+tog();
+</script></body></html>
+)rawliteral";
+
+    html.replace("__SSID__", preferences.getString("ssid", ""));
+    html.replace("__PASS__", preferences.getString("pass", ""));
+    html.replace("__URL__", serverUrl);
+    html.replace("__SPOS__", String(servoTutup));
+    html.replace("__SDIR__", servoCW ? "cw" : "ccw");
     server.send(200, "text/html", html);
+  });
+
+  // Endpoint tombol Apply: gerakkan servo langsung tanpa restart
+  server.on("/servo", HTTP_GET, [&]() {
+    if (!server.hasArg("pos")) {
+      server.send(400, "text/plain", "Parameter pos kosong");
+      return;
+    }
+    int pos = server.arg("pos").toInt();
+    if (pos < SERVO_MIN_SUDUT || pos > SERVO_MAX_SUDUT) {
+      server.send(400, "text/plain", "Sudut harus 15° - 165°");
+      return;
+    }
+    waktuMulaiAP = millis();
+    gerakkanServoSementara((uint16_t)pos);
+    server.send(200, "text/plain", "Servo di posisi " + String(pos) + "°");
   });
 
   // Simpan ke Preferences dan restart
@@ -446,29 +547,36 @@ void jalankanPortalAP() {
     preferences.putString("pass", server.arg("p"));
     String urlBaru = server.arg("u");
     urlBaru.trim();
-    while (urlBaru.endsWith("/")) { urlBaru.remove(urlBaru.length() - 1); } // Hapus trailing slash
+    while (urlBaru.endsWith("/")) { urlBaru.remove(urlBaru.length() - 1); }
     preferences.putString("serverUrl", urlBaru);
 
-    String deviceKey = server.arg("k");
-    if (deviceKey.length() > 0) {
-      preferences.putString("deviceKey", deviceKey);
+    String keyBaru = server.arg("k");
+    if (keyBaru.length() > 0) {
+      preferences.putString("deviceKey", keyBaru);
     }
 
+    if (server.arg("cfgServo") == "1") {
+      int pos = server.arg("sPos").toInt();
+      String dir = server.arg("sDir");
+      bool validCW = (dir == "cw") && (pos <= SERVO_MAX_SUDUT) && (pos - SERVO_DELTA_BUKA >= SERVO_MIN_SUDUT);
+      bool validCCW = (dir == "ccw") && (pos >= SERVO_MIN_SUDUT) && (pos + SERVO_DELTA_BUKA <= SERVO_MAX_SUDUT);
+      if (validCW || validCCW) {
+        preferences.putUShort("servoPos", (uint16_t)pos);
+        preferences.putBool("servoCW", validCW);
+      }
+    }
     server.send(200, "text/html", "<h3>Tersimpan! ESP32 sedang restart...</h3>");
     delay(1500);
     ESP.restart();
   });
 
   server.begin();
-  unsigned long waktuMulaiAP = millis();
-  // Tunggu maksimal 5 menit (300 detik)
   while (millis() - waktuMulaiAP < 300000) {
     server.handleClient();
     delay(5);
   }
   ESP.restart();
 }
-
 void inisiasiWifi() {
   String savedSsid = preferences.getString("ssid", "");
   String savedPass = preferences.getString("pass", "");
@@ -540,12 +648,14 @@ void taskPakan(void*) {
           jedaMs = ((uint32_t)sisaDetik * 1000UL) / (jumlahBuka - 1);
         }
       }
+      uint16_t sudutTutup = servoTutup;
+      uint16_t sudutBuka = hitungSudutBuka();
 
-      Serial.printf("🚀 Mulai pakan [%s]: %u g (%d kali buka, jeda %lu ms)\n",
-                    perintah.sumber, perintah.gram, jumlahBuka, jedaMs);
+      Serial.printf("🚀 Mulai pakan [%s]: %u g (%d kali buka, jeda %lu ms, servo %u°->%u°)\n",
+                    perintah.sumber, perintah.gram, jumlahBuka, jedaMs, sudutTutup, sudutBuka);
 
       servo.attach(pin_Servo, 500, 2400);
-      servo.write(0);
+      servo.write(sudutTutup);
 
       // 1. Nyalakan auger, tunggu awal 2 detik
       setRelay(LOW);
@@ -553,10 +663,10 @@ void taskPakan(void*) {
 
       // 2. Siklus buka-tutup servo
       for (int i = 0; i < jumlahBuka; i++) {
-        servo.write(90);
+        servo.write(sudutBuka);
         vTaskDelay(pdMS_TO_TICKS(WAKTU_BUKA_DETIK * 1000UL));
 
-        servo.write(0);
+        servo.write(sudutTutup);
         // Hanya tunggu jeda jika BUKAN bukaan terakhir
         if (i < jumlahBuka - 1) {
           vTaskDelay(pdMS_TO_TICKS(jedaMs));
@@ -566,7 +676,7 @@ void taskPakan(void*) {
       // 3. Tunggu akhir 10 detik setelah bukaan terakhir, lalu matikan auger
       vTaskDelay(pdMS_TO_TICKS(WAKTU_AKHIR_DETIK * 1000UL));
       setRelay(HIGH);
-      servo.detach();
+      // servo.detach();
 
       // 4. Kirim feeding log ke taskHttp
       antrikanFeedingLog(perintah.sumber, perintah.gram);
@@ -597,10 +707,15 @@ void setup() {
   digitalWrite(pin_IN1, HIGH);
   digitalWrite(pin_IN2, HIGH);
 
+  pinMode(pin_Servo, OUTPUT);
+  digitalWrite(pin_Servo, LOW);
+
   // Inisiasi Preference
   preferences.begin("feeder", false);
   serverUrl = preferences.getString("serverUrl", "");
   deviceKey = preferences.getString("deviceKey", "");
+  servoTutup = constrain(preferences.getUShort("servoPos", SERVO_DEFAULT_TUTUP), SERVO_MIN_SUDUT, SERVO_MAX_SUDUT);
+  servoCW = preferences.getBool("servoCW", false);
 
   jsonJadwalLama = preferences.getString("schedules", "");
   if (jsonJadwalLama.length() > 0) {
@@ -614,12 +729,14 @@ void setup() {
 
   client.setInsecure(); // Nonaktifkan verifikasi sertifikat SSL (untuk ngrok atau self-signed)
 
+  // Inisiasi Servo
+  inisiasiServo();
+
   // Inisiasi WiFi
   inisiasiWifi();
   configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
 
-  // Panggil Fungsi untuk Setup
-  inisiasiServo();
+  // Inisiasi Sensor VL53L0X
   inisiasiSensor();
 
   // Jalankan task HTTP di core 0 (loop() berjalan di core 1).
