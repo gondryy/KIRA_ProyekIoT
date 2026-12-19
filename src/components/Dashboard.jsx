@@ -924,7 +924,7 @@ const urgencyStyle = useMemo(() => {
               Pengaturan Jadwal
             </h2>
             <p className="text-xs font-bold text-[#8C3B0B] text-center mb-4">
-              Tiap 1x buka = 50g · Kelipatan 50g (50g – 3500g)
+              Tiap 1x buka = 50g · Kelipatan 50g (50g – 600g)
             </p>
 
             <div className="flex flex-col gap-3 mb-5">
