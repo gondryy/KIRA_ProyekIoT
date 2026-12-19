@@ -3,11 +3,32 @@ import { useState, useEffect, useCallback, useMemo } from 'react';
 const API_BASE_URL = 'https://kiraprojectiot.onrender.com';
 const ADMIN_EMAIL = 'kiraiot6@gmail.com';
 
-// Konstanta mekanik: tiap 1x buka = 50g pakan, kapasitas kontainer 3500g
-const MAX_CAPACITY_GRAMS = 3500;
-const GRAMS_PER_OPEN = 50;
-const MIN_PORTION_GRAMS = 50;
-const MAX_PORTION_GRAMS = 3500;
+// 1. Capacity & schedule constants (aligned with 28.8 L @ ~0.60 kg/L)
+export const MAX_CAPACITY_GRAMS = 17280; // was 20000
+export const GRAMS_PER_OPEN = 50;
+export const MIN_PORTION_GRAMS = 50;
+export const MAX_PORTION_GRAMS = 600;
+
+// 2. Remaining weight calculation from VL53L0X remainingPct
+export function estimateRemainingGrams(remainingPct) {
+  const clampedPct = Math.max(0, Math.min(100, Number(remainingPct) || 0));
+  return Math.round((clampedPct / 100) * MAX_CAPACITY_GRAMS);
+}
+
+// 3. Valve open-count helper for the schedule modal (e.g., 100g -> 2x buka)
+export function gramsToOpenCount(portionGrams) {
+  const parsed = Number(portionGrams) || 0;
+  return Math.max(0, Math.round(parsed / GRAMS_PER_OPEN));
+}
+
+// 4. Three-tier indicator helper (>80%, >=40%, >0%) + <=5% critical warning check
+export function getCapacityTier(remainingPct) {
+  const pct = Number(remainingPct) || 0;
+  if (pct > 80) return { label: "Aman", level: "high", isCritical: false };
+  if (pct >= 40) return { label: "Pantau", level: "medium", isCritical: false };
+  if (pct > 0) return { label: "Mendesak", level: "low", isCritical: pct <= 5 };
+  return { label: "Kosong", level: "empty", isCritical: true };
+}
 
 const PORTION_OPTIONS = Array.from(
   { length: Math.floor((MAX_PORTION_GRAMS - MIN_PORTION_GRAMS) / GRAMS_PER_OPEN) + 1 },
@@ -725,50 +746,6 @@ const urgencyStyle = useMemo(() => {
             </div>
           </div>
         </div>
-        {/* Kartu Status Urgensi Restock (Fuzzy Mamdani) */}
-        {fuzzyStatus && (
-          <div className={`bg-[#FFF8E7] rounded-3xl p-5 shadow-md border-2 ${urgencyStyle.border}`}>
-            {fuzzyStatus.safetyOverride && (
-              <div className="mb-3 bg-[#D94E34] text-white px-4 py-2 rounded-2xl text-xs md:text-sm font-black text-center tracking-wide animate-pulse">
-                🚨 PERINGATAN KRITIS: Sisa pakan ≤ 5% — Safety Override Aktif! Segera isi ulang wadah pakan.
-              </div>
-            )}
-
-            <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
-              <div>
-                <div className="flex items-center gap-2 flex-wrap">
-                  <h3 className="text-lg md:text-xl font-extrabold text-[#3B1E13]">
-                    URGENSI ISI ULANG PAKAN
-                  </h3>
-                  <span className={`text-xs font-black px-3 py-1 rounded-full ${urgencyStyle.badge}`}>
-                    {urgencyStyle.label}
-                  </span>
-                </div>
-                <p className="text-xs font-bold text-[#8C3B0B]/80 mt-1">
-                  Sisa Pakan (EMA): <span className="text-[#3B1E13]">{fuzzyStatus.smoothedPct}%</span> ·
-                  Beban Jadwal Harian: <span className="text-[#3B1E13]">{fuzzyStatus.dailyScheduledGrams} g/hari</span>
-                </p>
-              </div>
-
-              <div className="flex items-center gap-3 min-w-[200px]">
-                <div className="flex-1">
-                  <div className="w-full h-3 bg-[#F3E5C8] rounded-full overflow-hidden border border-[#8C3B0B]/20">
-                    <div
-                      className={`h-full transition-all duration-500 ${urgencyStyle.bar}`}
-                      style={{ width: `${Math.min(100, Math.max(0, fuzzyStatus.urgencyScore))}%` }}
-                    />
-                  </div>
-                </div>
-                <div className="text-right shrink-0">
-                  <span className="text-2xl font-black text-[#3B1E13] leading-none">
-                    {fuzzyStatus.urgencyScore}
-                  </span>
-                  <span className="text-xs font-bold text-[#8C3B0B]"> / 100</span>
-                </div>
-              </div>
-            </div>
-          </div>
-        )}
       </main>
 
       {/* Footer Kecil */}
