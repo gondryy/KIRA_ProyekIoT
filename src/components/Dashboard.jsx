@@ -539,6 +539,12 @@ const urgencyStyle = useMemo(() => {
     };
   }, [fuzzyStatus]);
 
+  const estimatedDaysLeft = useMemo(() => {
+    const daily = fuzzyStatus?.dailyScheduledGrams || 0;
+    if (daily <= 0) return null;
+    return (foodCapacity.grams / daily).toFixed(1);
+  }, [foodCapacity.grams, fuzzyStatus]);
+
   return (
     <div className="min-h-screen bg-checkerboard font-saeda flex flex-col items-center">
       <style>{`
@@ -718,7 +724,8 @@ const urgencyStyle = useMemo(() => {
               ))}
             </div>
           </div>
-          {/* Kartu Status Urgensi Restock (Fuzzy Mamdani) */}
+        </div>
+        {/* Kartu Status Urgensi Restock (Fuzzy Mamdani) */}
         {fuzzyStatus && (
           <div className={`bg-[#FFF8E7] rounded-3xl p-5 shadow-md border-2 ${urgencyStyle.border}`}>
             {fuzzyStatus.safetyOverride && (
@@ -762,7 +769,6 @@ const urgencyStyle = useMemo(() => {
             </div>
           </div>
         )}
-        </div>
       </main>
 
       {/* Footer Kecil */}
