@@ -12,6 +12,7 @@ const prisma = require('./config/prisma'); // Import Prisma client
 const logRoutes = require('./routes/logRoutes');
 const scheduleRoutes = require('./routes/scheduleRoutes');
 const userRoutes = require('./routes/userRoutes');
+const fuzzyRoutes = require('./routes/fuzzyRoutes');
 
 const app = express();
 
@@ -39,6 +40,7 @@ app.use(express.json());
 app.use('/api/logs', logRoutes);
 app.use('/api/schedules', scheduleRoutes);
 app.use('/api/users', userRoutes);
+app.use('/api/fuzzy', fuzzyRoutes);
 
 // Connect and verify PostgreSQL via Prisma
 prisma.$connect()
