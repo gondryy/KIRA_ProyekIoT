@@ -90,6 +90,8 @@ export default function Dashboard({ user, username = "MbahnyaDarus67", onLogout 
     percentage: 0,
     grams: 0,
   });
+  // 2b. State Status Urgensi Restock (Fuzzy Mamdani)
+  const [fuzzyStatus, setFuzzyStatus] = useState(null);
 
   // 3. State Tanggal Aktif & Seluruh Riwayat Pemberian Pakan
   const [currentDate, setCurrentDate] = useState(() => formatDateDDMMYYYY());
@@ -206,16 +208,31 @@ export default function Dashboard({ user, username = "MbahnyaDarus67", onLogout 
     }
   }, [isAdmin, token]);
 
+  // Ambil status urgensi restock dari mesin Fuzzy Mamdani (Backend)
+  const fetchFuzzyStatus = useCallback(async () => {
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/fuzzy/restock-status`);
+      const result = await res.json();
+      if (res.ok && result.success && result.data) {
+        setFuzzyStatus(result.data);
+      }
+    } catch (error) {
+      console.error('Gagal memuat status fuzzy restock:', error);
+    }
+  }, []);
+
   useEffect(() => {
     fetchSchedules();
     fetchLogsAndTelemetry();
+    fetchFuzzyStatus();
 
     const interval = setInterval(() => {
       fetchLogsAndTelemetry();
+      fetchFuzzyStatus();
     }, 5000);
 
     return () => clearInterval(interval);
-  }, [fetchSchedules, fetchLogsAndTelemetry]);
+  }, [fetchSchedules, fetchLogsAndTelemetry, fetchFuzzyStatus]);
 
   useEffect(() => {
     const dayWatcher = setInterval(() => {
@@ -483,6 +500,7 @@ export default function Dashboard({ user, username = "MbahnyaDarus67", onLogout 
       }
 
       await fetchSchedules();
+      await fetchFuzzyStatus();
       if (isAdmin && isAuditModalOpen) {
         await fetchAuditLogs();
       }
@@ -494,6 +512,32 @@ export default function Dashboard({ user, username = "MbahnyaDarus67", onLogout 
       setIsSavingSchedule(false);
     }
   };
+
+const urgencyStyle = useMemo(() => {
+    const status = fuzzyStatus?.urgencyStatus;
+    if (status === 'Mendesak') {
+      return {
+        badge: 'bg-[#D94E34] text-white',
+        bar: 'bg-[#D94E34]',
+        border: 'border-[#D94E34]/40',
+        label: '🚨 MENDESAK',
+      };
+    }
+    if (status === 'Pantau') {
+      return {
+        badge: 'bg-[#E68128] text-white',
+        bar: 'bg-[#E68128]',
+        border: 'border-[#E68128]/40',
+        label: '⚠️ PANTAU',
+      };
+    }
+    return {
+      badge: 'bg-[#1E822F] text-white',
+      bar: 'bg-[#1E822F]',
+      border: 'border-[#1E822F]/30',
+      label: '✅ AMAN',
+    };
+  }, [fuzzyStatus]);
 
   return (
     <div className="min-h-screen bg-checkerboard font-saeda flex flex-col items-center">
@@ -674,6 +718,50 @@ export default function Dashboard({ user, username = "MbahnyaDarus67", onLogout 
               ))}
             </div>
           </div>
+          {/* Kartu Status Urgensi Restock (Fuzzy Mamdani) */}
+        {fuzzyStatus && (
+          <div className={`bg-[#FFF8E7] rounded-3xl p-5 shadow-md border-2 ${urgencyStyle.border}`}>
+            {fuzzyStatus.safetyOverride && (
+              <div className="mb-3 bg-[#D94E34] text-white px-4 py-2 rounded-2xl text-xs md:text-sm font-black text-center tracking-wide animate-pulse">
+                🚨 PERINGATAN KRITIS: Sisa pakan ≤ 5% — Safety Override Aktif! Segera isi ulang wadah pakan.
+              </div>
+            )}
+
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+              <div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h3 className="text-lg md:text-xl font-extrabold text-[#3B1E13]">
+                    URGENSI ISI ULANG PAKAN
+                  </h3>
+                  <span className={`text-xs font-black px-3 py-1 rounded-full ${urgencyStyle.badge}`}>
+                    {urgencyStyle.label}
+                  </span>
+                </div>
+                <p className="text-xs font-bold text-[#8C3B0B]/80 mt-1">
+                  Sisa Pakan (EMA): <span className="text-[#3B1E13]">{fuzzyStatus.smoothedPct}%</span> ·
+                  Beban Jadwal Harian: <span className="text-[#3B1E13]">{fuzzyStatus.dailyScheduledGrams} g/hari</span>
+                </p>
+              </div>
+
+              <div className="flex items-center gap-3 min-w-[200px]">
+                <div className="flex-1">
+                  <div className="w-full h-3 bg-[#F3E5C8] rounded-full overflow-hidden border border-[#8C3B0B]/20">
+                    <div
+                      className={`h-full transition-all duration-500 ${urgencyStyle.bar}`}
+                      style={{ width: `${Math.min(100, Math.max(0, fuzzyStatus.urgencyScore))}%` }}
+                    />
+                  </div>
+                </div>
+                <div className="text-right shrink-0">
+                  <span className="text-2xl font-black text-[#3B1E13] leading-none">
+                    {fuzzyStatus.urgencyScore}
+                  </span>
+                  <span className="text-xs font-bold text-[#8C3B0B]"> / 100</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
         </div>
       </main>
 
