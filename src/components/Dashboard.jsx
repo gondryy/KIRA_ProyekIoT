@@ -566,6 +566,17 @@ const urgencyStyle = useMemo(() => {
     return (foodCapacity.grams / daily).toFixed(1);
   }, [foodCapacity.grams, fuzzyStatus]);
 
+  const capacityTier = useMemo(
+    () => getCapacityTier(foodCapacity.percentage),
+    [foodCapacity.percentage]
+  );
+
+  const showLowStockWarning =
+    capacityTier.isCritical ||
+    capacityTier.level === 'empty' ||
+    fuzzyStatus?.urgencyStatus === 'Mendesak' ||
+    fuzzyStatus?.safetyOverride === true;
+
   return (
     <div className="min-h-screen bg-checkerboard font-saeda flex flex-col items-center">
       <style>{`
@@ -623,12 +634,34 @@ const urgencyStyle = useMemo(() => {
         </div>
 
         {/* Baris 3 Kartu Menu */}
+        {showLowStockWarning && (
+          <div
+            role="alert"
+            className="bg-[#D94E34] text-white rounded-2xl px-5 py-3.5 shadow-md border-2 border-[#692515]/30 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2"
+          >
+            <div className="font-black text-sm md:text-base">
+              {capacityTier.level === 'empty'
+                ? '🚨 Peringatan: Kapasitas pakan kosong (0%) — segera isi ulang!'
+                : `🚨 Peringatan Kritis: Kapasitas pakan ${foodCapacity.percentage}% (${capacityTier.label})`}
+            </div>
+            <div className="text-xs font-extrabold bg-black/20 px-3 py-1 rounded-full self-start sm:self-auto">
+              {fuzzyStatus?.urgencyStatus ? `Fuzzy: ${fuzzyStatus.urgencyStatus}` : `Tier: ${capacityTier.label}`}
+              {estimatedDaysLeft ? ` · ~${estimatedDaysLeft} hari` : ''}
+            </div>
+          </div>
+        )}
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4 md:gap-6">
           {/* Kartu 1: KAPASITAS PAKAN */}
           <div className="bg-[#F3A831] rounded-3xl p-5 h-64 flex flex-col justify-between shadow-md">
             <h3 className="text-xl font-extrabold text-[#3B1E13] text-center leading-tight">
               KAPASITAS<br />PAKAN
             </h3>
+            
+            <div className="flex justify-center mt-1">
+              <span className={`text-[11px] font-black px-2.5 py-0.5 rounded-full ${urgencyStyle.badge}`}>
+                {fuzzyStatus?.urgencyStatus ? urgencyStyle.label : capacityTier.label.toUpperCase()}
+              </span>
+            </div>
 
             <div className="flex items-center justify-center gap-4 my-auto px-2">
               <div className="flex flex-col gap-2 w-20">
