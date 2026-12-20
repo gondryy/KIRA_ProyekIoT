@@ -15,6 +15,7 @@ const userRoutes = require('./routes/userRoutes');
 const fuzzyRoutes = require('./routes/fuzzyRoutes');
 
 const app = express();
+app.set('trust proxy', 1);
 
 // Middleware
 const allowedOrigins = [
