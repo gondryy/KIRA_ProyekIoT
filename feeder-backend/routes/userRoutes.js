@@ -20,3 +20,17 @@ router.post('/login', loginLimiter, userController.login);
 router.put('/change-password', auth, userController.changePassword);
 
 module.exports = router;
+
+const resetLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 5,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: 'Terlalu banyak permintaan reset. Coba lagi dalam 15 menit.'
+  }
+});
+
+router.post('/forgot-password', resetLimiter, userController.forgotPassword);
+router.post('/reset-password', resetLimiter, userController.resetPassword);
